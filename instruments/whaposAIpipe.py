@@ -1298,8 +1298,7 @@ class WhaposPipeline:
                  "mephem": moon_info["moon"],
                  "texp": float(header["EXPTIME"])} }
 
-    @staticmethod
-    def _mask_problem_orders(spec: np.ndarray, weights: np.ndarray) -> None:
+    def _mask_problem_orders(self, spec: np.ndarray, weights: np.ndarray) -> None:
         """Disable orders containing strong telluric or contaminating bands."""
         for order in range(spec.shape[1]):
             wave = spec[0, order]
