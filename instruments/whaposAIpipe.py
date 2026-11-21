@@ -44,6 +44,7 @@ C_KMS = 299792.458
 C_MS = 299792458.0
 WIDE_TRACE_METHOD = "wide_edges_v1"
 WIDE_IDENTIFICATION_METHOD = "multi_order_v1"
+WAVELENGTH_FIT_VERSION = "physical_order_domain_v1"
 
 
 def _available_order_files(order_dir: Path) -> dict[int, Path]:
@@ -596,6 +597,7 @@ class WhaposPipeline:
                     cached_solution = pickle.load(stream, encoding="latin1")
                 if (cached_solution.get("order_mapping") == self.order_mapping
                         and cached_solution.get("order_offset") == self.offset
+                        and cached_solution.get("wavelength_fit_version") == WAVELENGTH_FIT_VERSION
                         and (self.trace_signature is None
                              or cached_solution.get("trace_signature") == self.trace_signature)):
                     solution = cached_solution
@@ -622,7 +624,7 @@ class WhaposPipeline:
         with fits.open(extracted_path, memmap=False) as hdul:
             extracted = np.asarray(hdul[0].data)
         lines = extracted[:, 1, :]
-        flux_variance = extracted[:, 2, :]
+        flux_inverse_variance = extracted[:, 2, :]
         pixels: list[np.ndarray] = []
         wavelengths: list[np.ndarray] = []
         orders: list[np.ndarray] = []
@@ -638,12 +640,12 @@ class WhaposPipeline:
             normalization = scipy.signal.medfilt(self.flat_spectrum[row, 1], 31)
             raw = lines[row] / normalization
             arc_order = raw - scipy.signal.medfilt(raw, 101)
-            pixel_variance = np.asarray(flux_variance[row], dtype=float)
-            weights = np.zeros_like(pixel_variance)
-            valid_variance = (np.isfinite(pixel_variance) & (pixel_variance > 0)
+            pixel_inverse_variance = np.asarray(flux_inverse_variance[row], dtype=float)
+            weights = np.zeros_like(pixel_inverse_variance)
+            valid_variance = (np.isfinite(pixel_inverse_variance) & (pixel_inverse_variance > 0)
                               & np.isfinite(normalization) & (normalization > 0))
             weights[valid_variance] = (
-                normalization[valid_variance] / np.sqrt(pixel_variance[valid_variance])
+                normalization[valid_variance] * np.sqrt(pixel_inverse_variance[valid_variance])
             )
             try:
                 fit = whaposAIutils.Initial_Wav_Calibration(
@@ -705,16 +707,19 @@ class WhaposPipeline:
         if len(all_pixels) < len(initial):
             raise RuntimeError("Too few calibration lines for the global wavelength fit")
         initial[0] = global_zero
+        order0 = self.order_mapping[0][1]
+        order_span = self.order_mapping[-1][1] - order0 + 1
         fit = GLOBALutils.Fit_Global_Wav_Solution(
-            all_pixels, all_wavelengths, all_orders, global_weights,
+            all_pixels, all_wavelengths, all_orders - order0, global_weights,
             initial, Cheby=True, maxrms=self.instrument.max_wavelength_rms,
             Inv=self.instrument.inverse_order,
             minlines=self.instrument.min_global_lines,
-            order0=self.instrument.order_zero, ntotal=self.ntotal,
+            order0=order0, ntotal=order_span,
             npix=len(last_order), nx=self.instrument.wavelength_degree_x,
             nm=self.instrument.wavelength_degree_order,
         )
         coefficients, gpix, gord, gwav, accepted, rms, residuals = fit
+        gord = gord + order0
         if not np.isfinite(rms) or rms > self.instrument.max_wavelength_rms:
             print(f"\tWarning: global wavelength fit RMS {rms:.1f} m/s is not within "
                   f"the {self.instrument.max_wavelength_rms:.1f} m/s target")
@@ -723,7 +728,7 @@ class WhaposPipeline:
         for out_order, (row, physical_order) in enumerate(self.order_mapping):
             chebyshev = GLOBALutils.Calculate_chebs(
                 x, physical_order, Inverse=self.instrument.inverse_order,
-                order0=self.instrument.order_zero, ntotal=self.ntotal,
+                order0=order0, ntotal=order_span,
                 npix=len(last_order), nx=self.instrument.wavelength_degree_x,
                 nm=self.instrument.wavelength_degree_order,
             )
@@ -744,6 +749,9 @@ class WhaposPipeline:
             "order_mapping": self.order_mapping,
             "order_offset": self.offset,
             "trace_signature": self.trace_signature,
+            "wavelength_fit_version": WAVELENGTH_FIT_VERSION,
+            "wavelength_order0": order0,
+            "wavelength_order_span": order_span,
         }
         return solution, output
 
@@ -756,12 +764,14 @@ class WhaposPipeline:
             absolute = pickle.load(stream, encoding="latin1")
         solution = self.reference_solution
         product = self.thar_products[str(self.thars[len(self.thars) // 2])]
+        order0 = absolute.get("wavelength_order0", self.instrument.order_zero)
+        order_span = absolute.get("wavelength_order_span", self.ntotal)
         shift = GLOBALutils.Global_Wav_Solution_vel_shift(
-            solution["G_pix"], solution["G_wav"], solution["G_ord"],
+            solution["G_pix"], solution["G_wav"], solution["G_ord"] - order0,
             np.ones(len(solution["G_ord"])), absolute["p1"], Cheby=True,
-            Inv=True, maxrms=self.instrument.max_wavelength_rms,
+            Inv=self.instrument.inverse_order, maxrms=self.instrument.max_wavelength_rms,
             minlines=self.instrument.min_global_lines,
-            order0=self.instrument.order_zero, ntotal=self.ntotal,
+            order0=order0, ntotal=order_span,
             npix=product.shape[2], nx=self.instrument.wavelength_degree_x,
             nm=self.instrument.wavelength_degree_order,
         )
@@ -895,13 +905,15 @@ class WhaposPipeline:
         arc_path = str(self.thars[arc_index])
         arc_solution = self.wav_solutions[arc_path]
         reference = self.reference_solution
+        order0 = reference["wavelength_order0"]
+        order_span = reference["wavelength_order_span"]
         shift_result = GLOBALutils.Global_Wav_Solution_vel_shift(
             arc_solution["All_Pixel_Centers"], arc_solution["All_Wavelengths"],
-            arc_solution["All_Orders"], np.ones(arc_solution["All_Intensities"].shape),
-            reference["p1"], Cheby=True, Inv=True,
+            arc_solution["All_Orders"] - order0, np.ones(arc_solution["All_Intensities"].shape),
+            reference["p1"], Cheby=True, Inv=self.instrument.inverse_order,
             maxrms=self.instrument.max_wavelength_rms,
             minlines=self.instrument.min_global_lines,
-            order0=self.instrument.order_zero, ntotal=self.ntotal,
+            order0=order0, ntotal=order_span,
             npix=len(arc_solution["thar_order"]),
             nx=self.instrument.wavelength_degree_x,
             nm=self.instrument.wavelength_degree_order,
@@ -983,7 +995,8 @@ class WhaposPipeline:
         for output_order, (order, physical_order) in enumerate(self.order_mapping):
             basis = GLOBALutils.Calculate_chebs(
                 x, physical_order, Inverse=self.instrument.inverse_order,
-                order0=self.instrument.order_zero, ntotal=self.ntotal,
+                order0=self.reference_solution["wavelength_order0"],
+                ntotal=self.reference_solution["wavelength_order_span"],
                 npix=len(x), nx=self.instrument.wavelength_degree_x,
                 nm=self.instrument.wavelength_degree_order,
             )

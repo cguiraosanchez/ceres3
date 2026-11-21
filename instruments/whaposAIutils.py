@@ -16,7 +16,7 @@ from typing import Any
 import emcee
 import numpy as np
 import scipy
-from scipy import interpolate, ndimage, optimize, signal
+from scipy import interpolate, ndimage, optimize, signal, special
 from astropy import units as u
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord
 from astropy.io import fits as pyfits
@@ -27,7 +27,9 @@ from ceres3.utils import globalutils as GLOBALutils
 
 _C_MS = 299792458.0
 _SECONDS_PER_DAY = 86400.0
-_SUBPIXEL_FACTOR = 100
+_PROFILE_NODES, _PROFILE_WEIGHTS = np.polynomial.legendre.leggauss(48)
+_PROFILE_NODES = (_PROFILE_NODES + 1.0) / 2.0
+_PROFILE_WEIGHTS = _PROFILE_WEIGHTS / 2.0
 
 
 def _image2d(value: Any, name: str) -> np.ndarray:
@@ -732,19 +734,12 @@ def AnaliticProfile1D(p, x, R=2.3):
         return np.empty(0)
     if R <= 0 or parameters[2] <= 0:
         raise ValueError("fibre radius and profile width must be positive")
-    high_x = np.arange(x[0], x[-1] + 1.0, 1.0 / _SUBPIXEL_FACTOR)
-    expected_count = len(x) * _SUBPIXEL_FACTOR
-    if len(high_x) != expected_count:
-        high_x = x[0] + np.arange(expected_count) / _SUBPIXEL_FACTOR
-    distance = high_x - parameters[0]
-    profile = np.zeros(len(high_x))
-    inside = (distance >= 0) & (distance <= R)
-    profile[inside] = 2.0 * np.sqrt(np.maximum(R * R - distance[inside] ** 2, 0.0))
-    profile = ndimage.gaussian_filter1d(profile, parameters[2] * _SUBPIXEL_FACTOR, mode="reflect")
-    maximum = float(profile.max())
-    if maximum > 0:
-        profile *= parameters[1] / maximum
-    return profile.reshape(len(x), _SUBPIXEL_FACTOR).mean(axis=1)
+    offsets = R * _PROFILE_NODES
+    mass = (R * _PROFILE_WEIGHTS
+            * 2.0 * np.sqrt(R * R - offsets * offsets))
+    lower = (x[:, None] - parameters[0] - offsets) / parameters[2]
+    integrated = special.ndtr(lower + 1.0 / parameters[2]) - special.ndtr(lower)
+    return parameters[1] * (integrated @ mass) / (2.0 * R)
 
 
 def FitCompProf(X, Y, p0, fibre_ap, weights=None,
@@ -774,7 +769,7 @@ def FitCompProf(X, Y, p0, fibre_ap, weights=None,
                 [np.inf, np.inf, np.inf]),
     )
     if return_centroid_uncertainty:
-        if np.linalg.matrix_rank(fitted.jac) < len(initial):
+        if not fitted.success or np.linalg.matrix_rank(fitted.jac) < len(initial):
             return fitted.x, np.inf
         information = fitted.jac.T @ fitted.jac
         covariance = np.linalg.pinv(information, hermitian=True)
