@@ -172,6 +172,198 @@ def get_data(path):
     return np.fliplr(_image2d(data, "FITS image").T)
 
 
+def _order_peaks(profile):
+    """Find order centers from the midpoint of their half-prominence edges."""
+    profile = np.asarray(profile, dtype=float)
+    if not np.all(np.isfinite(profile)):
+        raise ValueError("Flat profile contains non-finite pixels")
+    differences = np.diff(profile, n=2)
+    noise = np.median(np.abs(differences - np.median(differences))) / (0.67449 * np.sqrt(6))
+    smoothed = ndimage.gaussian_filter1d(profile, 1.0)
+    peaks, properties = signal.find_peaks(
+        smoothed, prominence=max(5.0 * noise, np.finfo(float).eps),
+        distance=8, width=2,
+    )
+    centers = 0.5 * (properties["left_ips"] + properties["right_ips"])
+    return centers, properties["widths"]
+
+
+def order_profile_width(flat):
+    """Measure the median smoothed order width at the detector center."""
+    image = _image2d(flat, "flat")
+    middle = image.shape[0] // 2
+    _, widths = _order_peaks(np.median(image[max(0, middle - 4):middle + 5], axis=0))
+    if len(widths) < 3:
+        raise ValueError("Too few order peaks found in the master flat")
+    return float(np.median(widths))
+
+
+def trace_wide_orders(flat, degree):
+    """Trace broad orders using their half-height edges rather than peak maxima.
+
+    ``flat`` has dispersion along its first axis, as in MasterFlat.fits.
+    """
+    image = _image2d(flat, "flat")
+    if image.shape[0] < degree + 1 or image.shape[1] < 8:
+        raise ValueError("Flat image is too small to trace orders")
+    middle = image.shape[0] // 2
+    centers, _ = _order_peaks(np.median(image[middle - 4:middle + 5], axis=0))
+    if len(centers) < 3:
+        raise ValueError("Too few order peaks found in the master flat")
+
+    columns = np.unique(np.r_[np.arange(middle, -1, -16),
+                              np.arange(middle, image.shape[0], 16),
+                              0, image.shape[0] - 1])
+    samples = np.full((len(centers), len(columns)), np.nan)
+    middle_index = int(np.searchsorted(columns, middle))
+    samples[:, middle_index] = centers
+    spacing = np.minimum(np.r_[np.inf, np.diff(centers)],
+                         np.r_[np.diff(centers), np.inf])
+
+    for direction in (-1, 1):
+        prediction = centers.copy()
+        indices = range(middle_index + direction,
+                        -1 if direction < 0 else len(columns), direction)
+        for column_index in indices:
+            column = columns[column_index]
+            lo, hi = max(0, column - 4), min(image.shape[0], column + 5)
+            found, _ = _order_peaks(np.median(image[lo:hi], axis=0))
+            if not len(found):
+                continue
+            nearest = np.argmin(np.abs(prediction[:, None] - found), axis=1)
+            measured = found[nearest]
+            matched = np.abs(measured - prediction) < 0.4 * spacing
+            unique, counts = np.unique(nearest[matched], return_counts=True)
+            duplicates = unique[counts > 1]
+            matched &= ~np.isin(nearest, duplicates)
+            if np.any(matched):
+                drift = np.median(measured[matched] - prediction[matched])
+                prediction += drift
+                prediction[matched] = measured[matched]
+                samples[matched, column_index] = measured[matched]
+
+    coefficients = []
+    for index, values in enumerate(samples):
+        valid = np.isfinite(values)
+        if np.count_nonzero(valid) < max(degree + 1, len(columns) // 3):
+            raise ValueError(f"Could not trace order candidate {index}: too few measurements")
+        for _ in range(3):
+            coefficients_i = np.polyfit(columns[valid], values[valid], degree)
+            residuals = values - np.polyval(coefficients_i, columns)
+            scale = 1.4826 * np.median(np.abs(residuals[valid] - np.median(residuals[valid])))
+            keep = valid & (np.abs(residuals) <= max(1.0, 4.0 * scale))
+            if np.count_nonzero(keep) < degree + 1 or np.array_equal(keep, valid):
+                break
+            valid = keep
+        coefficients.append(coefficients_i)
+    return np.asarray(coefficients)
+
+
+def flat_background(flat, centers, aperture):
+    """Interpolate scattered light from gaps between the traced flat orders."""
+    image = _image2d(flat, "flat")
+    centers = np.asarray(centers, dtype=float)
+    if centers.ndim != 2 or centers.shape[1] != image.shape[1] or len(centers) < 2:
+        raise ValueError("Order centers must have shape (at least 2 orders, dispersion pixels)")
+    if aperture < 1 or not np.all(np.isfinite(centers)):
+        raise ValueError("Order centers and aperture must be valid")
+    smooth = ndimage.median_filter(image, size=(1, 9), mode="nearest")
+    spatial = np.arange(image.shape[0])
+    background = np.empty(image.shape, dtype=np.float32)
+    for column in range(image.shape[1]):
+        positions = centers[:, column]
+        if np.any(np.diff(positions) <= 0):
+            raise ValueError(f"Order traces cross at column {column}")
+        points, values = [], []
+        for left, right in zip(positions[:-1], positions[1:]):
+            start = max(0, int(np.ceil(left + aperture + 1)))
+            end = min(image.shape[0], int(np.floor(right - aperture - 1)) + 1)
+            if start >= end:
+                continue
+            gap = smooth[start:end, column]
+            if not np.all(np.isfinite(gap)):
+                raise ValueError(f"Non-finite background samples at column {column}")
+            points.append(0.5 * (start + end - 1))
+            values.append(np.median(gap))
+        if len(points) < 2:
+            raise ValueError(f"Too few inter-order gaps at column {column}")
+        background[:, column] = np.interp(spatial, points, values)
+    return ndimage.median_filter(background, size=(1, 15), mode="nearest")
+
+
+def identify_wide_orders(spectrum, order_files, window=100, min_orders=9):
+    """Identify an order sequence and common pixel shift from multiple line lists."""
+    spectrum = _image2d(spectrum, "spectrum")
+    if spectrum.shape[1] < 101 or window < 1 or min_orders < 2:
+        raise ValueError("Invalid spectrum dimensions or order-identification parameters")
+    if not np.all(np.isfinite(spectrum)):
+        raise ValueError("ThAr spectrum contains non-finite pixels")
+    order_numbers = sorted(order_files)
+    if len(order_numbers) < min_orders or len(spectrum) < min_orders:
+        raise ValueError("Too few orders for wide-order identification")
+    npix = spectrum.shape[1]
+    masks = []
+    for physical_order in order_numbers:
+        path = order_files[physical_order]
+        positions = np.loadtxt(path, usecols=1, ndmin=1)
+        positions = np.rint(positions).astype(int)
+        positions = positions[(positions > 1) & (positions < npix - 2)]
+        if not len(positions):
+            raise ValueError(f"No usable reference lines in {path}")
+        mask = np.zeros(npix)
+        for offset in (-1, 0, 1):
+            mask[positions + offset] = 1.0
+        masks.append(mask)
+
+    lags = signal.correlation_lags(npix, npix)
+    selected = np.abs(lags) <= window
+    lags = lags[selected]
+    correlations = np.empty((len(spectrum), len(masks), len(lags)))
+    usable = np.zeros(len(spectrum), dtype=bool)
+    for row, values in enumerate(spectrum):
+        values = values - signal.medfilt(values, 101)
+        norm = np.linalg.norm(values)
+        if not np.isfinite(norm) or norm == 0:
+            correlations[row] = 0
+            continue
+        usable[row] = True
+        for index, mask in enumerate(masks):
+            correlations[row, index] = signal.correlate(
+                values, mask, mode="full", method="fft"
+            )[selected] / (norm * np.linalg.norm(mask))
+
+    reference_index = {order: index for index, order in enumerate(order_numbers)}
+    candidates = []
+    for first in range(order_numbers[0] - len(spectrum) + 1, order_numbers[-1] + 1):
+        indices = [(row, reference_index[first + row]) for row in range(len(spectrum))
+                   if usable[row] and first + row in reference_index]
+        if len(indices) < min_orders:
+            continue
+        values = np.asarray([correlations[row, index] for row, index in indices])
+        deviation = np.std(values, axis=1, keepdims=True)
+        informative = deviation[:, 0] > np.finfo(float).eps
+        if np.count_nonzero(informative) < min_orders:
+            continue
+        values, deviation = values[informative], deviation[informative]
+        normalized = (values - np.median(values, axis=1, keepdims=True)) / deviation
+        scores = np.mean(normalized, axis=0) * np.sqrt(len(values))
+        best = int(np.argmax(scores))
+        candidates.append((float(scores[best]), first, best, scores))
+    if len(candidates) < 2:
+        raise ValueError("Too few viable order mappings for wide-order identification")
+    candidates.sort(key=lambda result: result[0], reverse=True)
+    score, first, best, scores = candidates[0]
+    if score < 6 or score < 1.5 * candidates[1][0]:
+        raise ValueError("Wide-order identification is ambiguous; check the ThAr reference lists")
+    shift = float(lags[best])
+    if 0 < best < len(lags) - 1:
+        left, middle, right = scores[best - 1:best + 2]
+        curvature = left - 2 * middle + right
+        if curvature < 0:
+            shift += float(np.clip(0.5 * (left - right) / curvature, -0.5, 0.5))
+    return first, shift
+
+
 def good_orders(coef, nord, ny, nx, ext_aperture):
     """Keep the contiguous leading orders whose aperture fits on the detector."""
     coefficients = np.asarray(coef)
@@ -288,6 +480,10 @@ def get_name(arch):
     return name
 
 
+class InsufficientCalibrationLinesError(ValueError):
+    """An order does not contain enough usable calibration lines."""
+
+
 def Initial_Wav_Calibration(filename, spec, order, wei, porder=3, rmsmax=75,
                             minlines=10, FixEnds=True, Dump_Argon=False,
                             Dump_AllLines=False, Cheby=False, rough_shift=0.0,
@@ -343,7 +539,9 @@ def Initial_Wav_Calibration(filename, spec, order, wei, porder=3, rmsmax=75,
                     record += (centroid_uncertainty,)
                 records.append(record)
     if len(records) < max(minlines, porder + 1):
-        raise ValueError(f"Only {len(records)} usable lines found; need at least {max(minlines, porder + 1)}")
+        raise InsufficientCalibrationLinesError(
+            f"Only {len(records)} usable lines found; need at least {max(minlines, porder + 1)}"
+        )
     data = np.asarray(records, dtype=float)
     pixels, wavelengths = data[:, 0], data[:, 1]
     centroids, sigmas, intensities = data[:, 2], data[:, 3], data[:, 4]

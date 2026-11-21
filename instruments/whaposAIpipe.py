@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import glob
+import hashlib
 import os
 import pickle
 import sys
@@ -31,7 +32,7 @@ import numpy as np
 import scipy
 import scipy.interpolate
 import scipy.signal
-import statsmodels.api as sm
+from statsmodels.nonparametric.smoothers_lowess import lowess as LOWESS
 from astropy.io import fits
 from math import radians
 
@@ -39,9 +40,37 @@ from ceres3.ext import Marsh
 from ceres3.instruments import whaposAIutils
 from ceres3.utils import correlation, globalutils as GLOBALutils, jplephem
 
-LOWESS = sm.nonparametric.lowess
 C_KMS = 299792.458
 C_MS = 299792458.0
+WIDE_TRACE_METHOD = "wide_edges_v1"
+WIDE_IDENTIFICATION_METHOD = "multi_order_v1"
+
+
+def _available_order_files(order_dir: Path) -> dict[int, Path]:
+    """Find calibration tables keyed by their physical order numbers."""
+    available = {}
+    for path in order_dir.glob("whapos_*.iwdat"):
+        suffix = path.stem.removeprefix("whapos_")
+        if suffix.isascii() and suffix.isdigit():
+            physical_order = int(suffix)
+            if physical_order in available:
+                raise ValueError(f"Duplicate calibration files for order {physical_order}")
+            available[physical_order] = path
+    return available
+
+
+def _available_order_mapping(order_files: dict[int, Path], order_at_69: int,
+                             order_count: int, *,
+                             allow_missing_anchor: bool = False) -> list[tuple[int, int]]:
+    """Map available physical order numbers to extracted spectrum rows."""
+    if not allow_missing_anchor and not 0 <= order_at_69 < order_count:
+        raise ValueError("The identified order 69 is outside the extracted spectrum")
+    mapping = [(order_at_69 + physical_order - 69, physical_order)
+               for physical_order in sorted(order_files)
+               if 0 <= order_at_69 + physical_order - 69 < order_count]
+    if not mapping:
+        raise ValueError("No calibration orders overlap the extracted spectrum")
+    return mapping
 
 
 @dataclass(frozen=True)
@@ -117,6 +146,20 @@ class WhaposPipeline:
         self.barycenter_dir = ""
         self.ephemeris = "DEc403"
         self.drift_rows: list[np.ndarray] = []
+        self.trace_signature: str | None = None
+
+    def _cache_matches_trace(self, path: Path) -> bool:
+        if not path.exists():
+            return False
+        return (self.trace_signature is None
+                or fits.getheader(path).get("TRCSIG") == self.trace_signature)
+
+    def _write_trace_product(self, path: Path, data: np.ndarray,
+                             header: fits.Header | None = None) -> None:
+        hdu = fits.PrimaryHDU(np.asarray(data, dtype=np.float32), header=header)
+        if self.trace_signature is not None:
+            hdu.header["TRCSIG"] = self.trace_signature
+        hdu.writeto(path, overwrite=True)
 
     def run(self) -> None:
         """Run calibration stages, then reduce each selected science frame."""
@@ -188,6 +231,17 @@ class WhaposPipeline:
                 self.flat_header = hdul[0].header.copy()
             with trace_path.open("rb") as stream:
                 trace = pickle.load(stream, encoding="latin1")
+            if (not flat_rebuilt
+                    and trace.get("trace_method") != WIDE_TRACE_METHOD
+                    and whaposAIutils.order_profile_width(self.master_flat) > 6):
+                print("\tRebuilding legacy trace for wide orders")
+                self._make_master_flat(flat_path, trace_path)
+                flat_rebuilt = True
+                with fits.open(flat_path, memmap=False) as hdul:
+                    self.master_flat = np.asarray(hdul[0].data, dtype=np.float32)
+                    self.flat_header = hdul[0].header.copy()
+                with trace_path.open("rb") as stream:
+                    trace = pickle.load(stream, encoding="latin1")
             self.trace_coefficients = np.asarray(trace["c"])
             if not flat_rebuilt:
                 aperture = self._set_aperture_from_flat(
@@ -200,6 +254,14 @@ class WhaposPipeline:
                 if count == 0:
                     raise RuntimeError("No usable echelle orders found in the master flat")
             self.order_count = len(self.trace_coefficients)
+            self.wide_orders = trace.get("trace_method") == WIDE_TRACE_METHOD
+            if self.wide_orders:
+                digest = hashlib.sha256()
+                digest.update(WIDE_TRACE_METHOD.encode())
+                digest.update(np.asarray(self.trace_coefficients, dtype="<f8").tobytes())
+                digest.update(str(self.instrument.aperture).encode())
+                digest.update(str(self.flat_header.get("DATE", "")).encode())
+                self.trace_signature = digest.hexdigest()[:32]
 
         self._make_master_darks()
 
@@ -242,19 +304,40 @@ class WhaposPipeline:
         hdu.writeto(destination, overwrite=True)
         self._print_detector_metadata(self.flats[0])
 
-        coefficients, _ = GLOBALutils.get_them(
-            master.T, 4.0, self.instrument.trace_degree,
-            maxords=-1, nsigmas=5, mode=1,
-        )
+        wide_orders = whaposAIutils.order_profile_width(master) > 6
+        if wide_orders:
+            coefficients = whaposAIutils.trace_wide_orders(master, self.instrument.trace_degree)
+        else:
+            coefficients, _ = GLOBALutils.get_them(
+                master.T, 4.0, self.instrument.trace_degree,
+                maxords=-1, nsigmas=5, mode=1,
+            )
         aperture = self._set_aperture_from_flat(master, coefficients)
-        coefficients, count = whaposAIutils.good_orders(
-            coefficients, len(coefficients), master.shape[1], master.shape[0],
-            aperture,
-        )
+        if wide_orders:
+            x = np.arange(master.shape[0])
+            centers = np.asarray([np.polyval(row, x) for row in coefficients])
+            valid = np.all((centers - aperture >= 0)
+                           & (centers + aperture < master.shape[1]), axis=1)
+            edges = np.diff(np.r_[False, valid, False].astype(int))
+            starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+            if len(starts):
+                longest = int(np.argmax(ends - starts))
+                coefficients = coefficients[starts[longest]:ends[longest]]
+            else:
+                coefficients = coefficients[:0]
+            count = len(coefficients)
+        else:
+            coefficients, count = whaposAIutils.good_orders(
+                coefficients, len(coefficients), master.shape[1], master.shape[0],
+                aperture,
+            )
         if count == 0:
             raise RuntimeError("No usable echelle orders found in the master flat")
         trace = {"c": coefficients, "nord": count,
                  "bdate": hdu.header["BDATE"], "fdate": hdu.header["DATE"]}
+        if wide_orders:
+            trace["trace_method"] = WIDE_TRACE_METHOD
+            print(f"\tTraced {count} wide orders from profile edges")
         with trace_path.open("wb") as stream:
             pickle.dump(trace, stream, protocol=pickle.HIGHEST_PROTOCOL)
         print(f"\tMaster flat and trace written: {destination}")
@@ -371,13 +454,17 @@ class WhaposPipeline:
         optimal_path = out / "S_flat.fits"
         simple_path = out / "S_flat_simple.fits"
         force = self.instrument.force_flat_extract or self.config.just_flats
-        if force or not all(path.exists() for path in (profile_path, optimal_path, simple_path)):
+        paths = (profile_path, optimal_path, simple_path, out / "BKG_flat.fits")
+        if force or not all(self._cache_matches_trace(path) for path in paths):
             x = np.arange(self.master_flat.shape[0])
             centers = np.asarray([np.polyval(row, x) for row in self.trace_coefficients])
-            background = GLOBALutils.get_scat(self.master_flat.T, centers, span=8)
-            fits.PrimaryHDU(np.asarray(background, dtype=np.float32)).writeto(
-                out / "BKG_flat.fits", overwrite=True
-            )
+            if self.wide_orders:
+                background = whaposAIutils.flat_background(
+                    self.master_flat.T, centers, self.instrument.aperture
+                )
+            else:
+                background = GLOBALutils.get_scat(self.master_flat.T, centers, span=8)
+            self._write_trace_product(out / "BKG_flat.fits", background)
             flat = self.master_flat.T - background
             profile = GLOBALutils.obtain_P(
                 flat, self.trace_coefficients, self.instrument.aperture,
@@ -398,12 +485,12 @@ class WhaposPipeline:
             )
             simple = GLOBALutils.invert(simple)
             optimal = GLOBALutils.invert(optimal)
-            fits.PrimaryHDU(np.asarray(profile, dtype=np.float32)).writeto(profile_path, overwrite=True)
-            fits.PrimaryHDU(np.asarray(simple, dtype=np.float32)).writeto(simple_path, overwrite=True)
-            hdu = fits.PrimaryHDU(np.asarray(optimal, dtype=np.float32))
-            hdu.header["FDATE"] = self.flat_header.get("DATE", "")
-            hdu.header["DATE"] = self._now()
-            hdu.writeto(optimal_path, overwrite=True)
+            self._write_trace_product(profile_path, profile)
+            self._write_trace_product(simple_path, simple)
+            header = fits.Header()
+            header["FDATE"] = self.flat_header.get("DATE", "")
+            header["DATE"] = self._now()
+            self._write_trace_product(optimal_path, optimal, header)
 
         self.profile = fits.getdata(profile_path)
         with fits.open(optimal_path, memmap=False) as hdul:
@@ -423,7 +510,9 @@ class WhaposPipeline:
             mjds.append(mjd)
             simple_path = self.config.output_dir / f"{Path(path).stem}.spec.simple.fits.S"
             optimal_path = self.config.output_dir / f"{Path(path).stem}.spec.fits.S"
-            if self.instrument.force_thar_extract or self.config.just_thar or not simple_path.exists() or not optimal_path.exists():
+            if (self.instrument.force_thar_extract or self.config.just_thar
+                    or not self._cache_matches_trace(simple_path)
+                    or not self._cache_matches_trace(optimal_path)):
                 image = np.ascontiguousarray(np.fliplr(raw.T))
                 background = whaposAIutils.get_scat(image.astype(np.float32), self.profile.astype(np.float32), 1)
                 image -= background
@@ -437,59 +526,93 @@ class WhaposPipeline:
                     self.instrument.cosmic_sigma, self.instrument.min_column,
                     self.instrument.max_column, self.config.npools,
                 )
-                fits.PrimaryHDU(np.asarray(GLOBALutils.invert(simple), dtype=np.float32)).writeto(simple_path, overwrite=True)
-                hdu = fits.PrimaryHDU(np.asarray(GLOBALutils.invert(optimal), dtype=np.float32))
-                hdu.header["BDATE"] = fits.getheader(self.config.output_dir / "MasterBias.fits").get("DATE", "")
-                hdu.header["DATE"] = self._now()
-                hdu.writeto(optimal_path, overwrite=True)
+                self._write_trace_product(simple_path, GLOBALutils.invert(simple))
+                header = fits.Header()
+                header["BDATE"] = fits.getheader(self.config.output_dir / "MasterBias.fits").get("DATE", "")
+                header["DATE"] = self._now()
+                self._write_trace_product(optimal_path, GLOBALutils.invert(optimal), header)
 
         order_file = self.config.output_dir / "order_id.pkl"
+        self.order_files = _available_order_files(self.order_dir)
+        order_info = {}
         if order_file.exists():
             with order_file.open("rb") as stream:
                 order_info = pickle.load(stream, encoding="latin1")
-            self.start = int(order_info["start"])
-            self.end = int(order_info["end"])
+        if (order_info and self.trace_signature is not None
+                and (order_info.get("trace_signature") != self.trace_signature
+                     or order_info.get("identification_method") != WIDE_IDENTIFICATION_METHOD)):
+            print("\tReidentifying orders for the updated wide-order trace")
+            order_info = {}
+        if order_info:
             self.offset = float(order_info["offset"])
-            self.first_physical_order = int(order_info["idorder0"])
+            order_at_69 = int(order_info["start"]) + 69 - int(order_info["idorder0"])
+            if ((self.trace_signature is None and not 0 <= order_at_69 < self.order_count)
+                    or not np.isfinite(self.offset)):
+                raise ValueError(f"Invalid order 69 identification in {order_file}")
         else:
             first_arc = self.config.output_dir / f"{Path(self.thars[0]).stem}.spec.fits.S"
             spectrum = fits.getdata(first_arc)[:, 1, :]
-            order_at_69, self.offset = GLOBALutils.identify_order(
-                spectrum, str(self.order_dir / "whapos_69.iwdat"), window=100, di=0.5
-            )
-            self.start = order_at_69 - 9
-            self.end = self.start + 48
-            self.first_physical_order = 60
-            order_info = {"start": self.start, "end": self.end,
-                          "offset": self.offset, "idorder0": self.first_physical_order}
-            with order_file.open("wb") as stream:
-                pickle.dump(order_info, stream, protocol=pickle.HIGHEST_PROTOCOL)
-        if self.end - self.start + 1 > self.order_count:
-            raise ValueError("Wavelength order range exceeds the traced-order count")
+            if len(spectrum) != self.order_count:
+                raise ValueError("Extracted ThAr and traced-order counts differ")
+            if self.trace_signature is not None:
+                first_order, self.offset = whaposAIutils.identify_wide_orders(
+                    spectrum, self.order_files
+                )
+                order_at_69 = 69 - first_order
+            else:
+                order_at_69, self.offset = GLOBALutils.identify_order(
+                    spectrum, str(self.order_dir / "whapos_69.iwdat"), window=100, di=0.5
+                )
+        self.order_mapping = _available_order_mapping(
+            self.order_files, order_at_69, self.order_count,
+            allow_missing_anchor=self.trace_signature is not None,
+        )
+        self.start, self.first_physical_order = self.order_mapping[0]
+        self.end = self.order_mapping[-1][0]
+        self.ntotal = len(self.order_mapping)
+        order_info.update({"start": self.start, "end": self.end,
+                           "offset": self.offset, "idorder0": self.first_physical_order,
+                           "order_mapping": self.order_mapping})
+        if self.trace_signature is not None:
+            order_info["trace_signature"] = self.trace_signature
+            order_info["identification_method"] = WIDE_IDENTIFICATION_METHOD
+        with order_file.open("wb") as stream:
+            pickle.dump(order_info, stream, protocol=pickle.HIGHEST_PROTOCOL)
+        print(f"\tUsing {self.ntotal} calibrated orders: "
+              f"{self.first_physical_order} to {self.order_mapping[-1][1]}")
 
         order = np.argsort(mjds)
         self.thar_times = np.asarray(mjds)[order]
         self.thars = np.asarray(self.thars)[order]
-        self.ntotal = self.end - self.start + 1
         self.wav_solutions = {}
         self.thar_products = {}
         for index, path in enumerate(self.thars):
             solution_path = self.config.output_dir / f"{Path(path).stem}.wavsolpars.pkl"
             calibrated_path = self.config.output_dir / f"{Path(path).stem}.sp.fits"
-            if self.instrument.force_wavelength_fit or not solution_path.exists() or not calibrated_path.exists():
+            solution = None
+            if (not self.instrument.force_wavelength_fit and solution_path.exists()
+                    and calibrated_path.exists()):
+                with solution_path.open("rb") as stream:
+                    cached_solution = pickle.load(stream, encoding="latin1")
+                if (cached_solution.get("order_mapping") == self.order_mapping
+                        and cached_solution.get("order_offset") == self.offset
+                        and (self.trace_signature is None
+                             or cached_solution.get("trace_signature") == self.trace_signature)):
+                    solution = cached_solution
+            if solution is None:
                 solution, calibrated = self._fit_one_thar(path, index)
+                fits.PrimaryHDU(np.asarray(calibrated, dtype=np.float32)).writeto(calibrated_path, overwrite=True)
                 with solution_path.open("wb") as stream:
                     pickle.dump(solution, stream, protocol=pickle.HIGHEST_PROTOCOL)
-                fits.PrimaryHDU(np.asarray(calibrated, dtype=np.float32)).writeto(calibrated_path, overwrite=True)
             else:
-                with solution_path.open("rb") as stream:
-                    solution = pickle.load(stream, encoding="latin1")
                 calibrated = fits.getdata(calibrated_path)
             self.wav_solutions[str(path)] = solution
             self.thar_products[str(path)] = calibrated
         self.reference_solution = self.wav_solutions[str(self.thars[0])]
         first_product = self.thar_products[str(self.thars[0])]
-        self.reference_pixel = first_product[0, 25, len(self.reference_solution["thar_order"]) // 2]
+        reference_order = min(range(self.ntotal),
+                              key=lambda index: abs(self.order_mapping[index][1] - 85))
+        self.reference_pixel = first_product[0, reference_order, len(self.reference_solution["thar_order"]) // 2]
 
     def _fit_one_thar(self, path: str, arc_index: int) -> tuple[dict[str, Any], np.ndarray]:
         """Fit per-order line lists, then one robust 2-D wavelength surface."""
@@ -511,11 +634,7 @@ class WhaposPipeline:
         global_zero = None
         last_order = None
 
-        for row, physical_order in zip(
-            range(self.start, self.end + 1),
-            range(self.first_physical_order, self.first_physical_order + self.ntotal),
-        ):
-            order_text = f"{physical_order:02d}" if physical_order < 10 else str(physical_order)
+        for row, physical_order in self.order_mapping:
             normalization = scipy.signal.medfilt(self.flat_spectrum[row, 1], 31)
             raw = lines[row] / normalization
             arc_order = raw - scipy.signal.medfilt(raw, 101)
@@ -526,18 +645,24 @@ class WhaposPipeline:
             weights[valid_variance] = (
                 normalization[valid_variance] / np.sqrt(pixel_variance[valid_variance])
             )
-            fit = whaposAIutils.Initial_Wav_Calibration(
-                str(self.order_dir / f"whapos_{order_text}.iwdat"), arc_order,
-                row, weights, rmsmax=400, minlines=10, FixEnds=False,
-                Dump_Argon=False, Cheby=True,
-                porder=self.instrument.wavelength_degree_x,
-                rough_shift=self.offset, do_xc=False, line_width=6,
-                pixelization=True, return_centroid_uncertainty=True,
-            )
+            try:
+                fit = whaposAIutils.Initial_Wav_Calibration(
+                    str(self.order_files[physical_order]), arc_order,
+                    row, weights, rmsmax=400, minlines=10, FixEnds=False,
+                    Dump_Argon=False, Cheby=True,
+                    porder=self.instrument.wavelength_degree_x,
+                    rough_shift=self.offset, do_xc=False, line_width=6,
+                    pixelization=True, return_centroid_uncertainty=True,
+                )
+            except whaposAIutils.InsufficientCalibrationLinesError as error:
+                print(f"\tSkipping calibration lines for order {physical_order}: {error}")
+                continue
             (coeff_wav, _, pix, wav, _, _, line_centers, line_sigmas,
              line_intensity, line_centroid_uncertainties) = fit
-            if physical_order == 74:
-                global_zero = GLOBALutils.Cheby_eval(coeff_wav, 0.5 * (len(arc_order) - 1), len(arc_order))
+            if global_zero is None or physical_order == 74:
+                global_zero = physical_order * GLOBALutils.Cheby_eval(
+                    coeff_wav, 0.5 * (len(arc_order) - 1), len(arc_order)
+                )
             wavelength_derivative = (
                 GLOBALutils.Cheby_eval(coeff_wav, pix + 0.5, len(arc_order))
                 - GLOBALutils.Cheby_eval(coeff_wav, pix - 0.5, len(arc_order))
@@ -558,7 +683,7 @@ class WhaposPipeline:
             last_order = arc_order
 
         if global_zero is None or last_order is None:
-            raise RuntimeError("Reference order 74 was not successfully wavelength-calibrated")
+            raise RuntimeError("No orders were successfully wavelength-calibrated")
         all_pixels = np.concatenate(pixels)
         all_wavelengths = np.concatenate(wavelengths)
         all_orders = np.concatenate(orders)
@@ -575,7 +700,11 @@ class WhaposPipeline:
                                       self.instrument.wavelength_degree_order)
                               - min(self.instrument.wavelength_degree_x,
                                     self.instrument.wavelength_degree_order) + 2) // 2)
-        initial[0] = 74 * global_zero
+        if len(np.unique(all_orders)) <= self.instrument.wavelength_degree_order:
+            raise RuntimeError("Too few calibrated orders for the global wavelength fit")
+        if len(all_pixels) < len(initial):
+            raise RuntimeError("Too few calibration lines for the global wavelength fit")
+        initial[0] = global_zero
         fit = GLOBALutils.Fit_Global_Wav_Solution(
             all_pixels, all_wavelengths, all_orders, global_weights,
             initial, Cheby=True, maxrms=self.instrument.max_wavelength_rms,
@@ -586,11 +715,12 @@ class WhaposPipeline:
             nm=self.instrument.wavelength_degree_order,
         )
         coefficients, gpix, gord, gwav, accepted, rms, residuals = fit
+        if not np.isfinite(rms) or rms > self.instrument.max_wavelength_rms:
+            print(f"\tWarning: global wavelength fit RMS {rms:.1f} m/s is not within "
+                  f"the {self.instrument.max_wavelength_rms:.1f} m/s target")
         output = np.zeros((2, self.ntotal, lines.shape[1]))
         x = np.arange(lines.shape[1])
-        for out_order, physical_order in enumerate(
-            range(self.first_physical_order, self.first_physical_order + self.ntotal)
-        ):
+        for out_order, (row, physical_order) in enumerate(self.order_mapping):
             chebyshev = GLOBALutils.Calculate_chebs(
                 x, physical_order, Inverse=self.instrument.inverse_order,
                 order0=self.instrument.order_zero, ntotal=self.ntotal,
@@ -601,7 +731,7 @@ class WhaposPipeline:
                 coefficients, chebyshev, self.instrument.wavelength_degree_x,
                 self.instrument.wavelength_degree_order,
             )
-            output[1, out_order] = lines[self.start + out_order]
+            output[1, out_order] = lines[row]
         solution = {
             "p1": coefficients, "mjd": mjd, "G_pix": gpix, "G_ord": gord,
             "G_wav": gwav, "II": accepted, "rms_ms": rms,
@@ -611,6 +741,9 @@ class WhaposPipeline:
             "All_Wavelength_Uncertainties": all_wavelength_uncertainties,
             "All_Pixel_Centers": all_pixels, "All_Wavelengths": all_wavelengths,
             "thar_order": last_order, "All_Intensities": all_intensities,
+            "order_mapping": self.order_mapping,
+            "order_offset": self.offset,
+            "trace_signature": self.trace_signature,
         }
         return solution, output
 
@@ -723,18 +856,19 @@ class WhaposPipeline:
         profile = self.profile.copy()
         stem = Path(path).stem
         background_path = self.config.output_dir / f"BKG_{stem}.fits"
-        if background_path.exists():
+        if self._cache_matches_trace(background_path):
             background = fits.getdata(background_path)
         else:
             background = whaposAIutils.get_scat(image, profile, 1)
-            fits.PrimaryHDU(np.asarray(background, dtype=np.float32)).writeto(background_path)
+            self._write_trace_product(background_path, background)
         image -= background
 
         simple_path = self.config.output_dir / f"{stem}.spec.simple.fits.S"
         optimal_path = self.config.output_dir / f"{stem}.spec.fits.S"
         background_spec_path = self.config.output_dir / f"{stem}.spec.bac.fits.S"
         force = self.instrument.force_science_extract
-        if force or not all(item.exists() for item in (simple_path, optimal_path, background_spec_path)):
+        if force or not all(self._cache_matches_trace(item)
+                            for item in (simple_path, optimal_path, background_spec_path)):
             simple = GLOBALutils.simple_extraction(
                 image.T, self.trace_coefficients, self.instrument.aperture,
                 self.instrument.min_column, self.instrument.max_column, self.config.npools,
@@ -752,7 +886,7 @@ class WhaposPipeline:
             for destination, array in ((simple_path, GLOBALutils.invert(simple)),
                                        (optimal_path, GLOBALutils.invert(optimal)),
                                        (background_spec_path, GLOBALutils.invert(background_spec))):
-                fits.PrimaryHDU(np.asarray(array, dtype=np.float32)).writeto(destination, overwrite=True)
+                self._write_trace_product(destination, array)
         simple_spectrum = fits.getdata(simple_path)
         optimal_spectrum = fits.getdata(optimal_path)
         background_spectrum = fits.getdata(background_spec_path)
@@ -846,8 +980,7 @@ class WhaposPipeline:
         """Assemble the legacy 11-plane, order-by-pixel spectral product."""
         spec = np.zeros((11, self.ntotal, image.shape[0]), dtype=np.float64)
         x = np.arange(image.shape[0])
-        for output_order, order in enumerate(range(self.start, self.end + 1)):
-            physical_order = self.first_physical_order + output_order
+        for output_order, (order, physical_order) in enumerate(self.order_mapping):
             basis = GLOBALutils.Calculate_chebs(
                 x, physical_order, Inverse=self.instrument.inverse_order,
                 order0=self.instrument.order_zero, ntotal=self.ntotal,
@@ -976,7 +1109,8 @@ class WhaposPipeline:
         p1, model, gaussian, gaussian_model, levels = fit
         p1_m, model_m, gaussian_m, gaussian_model_m, levels_m = moon_fit
         bisector = GLOBALutils.calc_bss(velocities, averaged)[0]
-        snr_order = min(21, spec.shape[1] - 1)
+        snr_order = min(range(self.ntotal),
+                        key=lambda index: abs(self.order_mapping[index][1] - 81))
         snr_values = spec[8, snr_order, 1000:min(1101, spec.shape[2])]
         snr_values = snr_values[np.isfinite(snr_values)]
         snr = max(float(np.median(snr_values)) if snr_values.size else 1.0, 1.0)

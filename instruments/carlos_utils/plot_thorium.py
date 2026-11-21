@@ -25,12 +25,12 @@ plane_a = data[0]
 plane_b = data[1]
 
 # Identificamos automáticamente cuál es la longitud de onda comprobando el rango de valores
-if np.nanmean(plane_a) > np.nanmean(plane_b):
-  wavelength = plane_a
-  flux = plane_b
-else:
-  wavelength = plane_b
-  flux = plane_a
+#if np.nanmean(plane_a) > np.nanmean(plane_b):
+wavelength = plane_a
+flux = plane_b
+#else:
+#  wavelength = plane_b
+#  flux = plane_a
 
 # Configuración de la figura para visualizar los 49 órdenes
 plt.figure(figsize=(12, 7))

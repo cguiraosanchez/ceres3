@@ -19,7 +19,7 @@ if not hasattr(integrate, 'simps'):
     integrate.simps = integrate.simpson
 import scipy.special as sp
 import requests
-import statsmodels.api as sm
+from statsmodels.nonparametric.smoothers_lowess import lowess
 from astropy.io import fits as pyfits
 from PyAstronomy import pyasl
 
@@ -45,8 +45,6 @@ def _order_filter_native(a, domain, rank):
 scipy.signal.order_filter = _order_filter_native
 
 from ceres3.ext import CCF, Marsh
-
-lowess = sm.nonparametric.lowess
 
 global GDATA, GDATA_FLAT, GDATA_XCOLS, P, P_FLAT
 
