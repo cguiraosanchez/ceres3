@@ -20,7 +20,7 @@ import os
 import pickle
 import sys
 import traceback
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -106,19 +106,84 @@ class InstrumentConfig:
     marsh_sigma: float = 10.0
     cosmic_sigma: float = 10.0
     min_column: int = 0
-    max_column: int = 1756
+    max_column: int | None = None
     order_zero: int = 0
     wavelength_degree_x: int = 4
     wavelength_degree_order: int = 8
     min_global_lines: int = 500
     max_wavelength_rms: float = 120.0
+    per_order_rmsmax: float = 400.0
+    min_per_order_lines: int = 10
+    per_order_line_width: float = 6.0
+    flat_normalization_filter: int = 31
+    arc_background_filter: int = 101
     inverse_order: bool = True
+    aperture_profile_columns: int = 64
+    aperture_min_profiles: int = 10
+    aperture_radius_min: int = 4
+    aperture_radius_max: int = 12
+    drift_error_limit_ms: float = 6.0
+    observatory_altitude: float = 2896.0
+    observatory_latitude: float = 37.0642
+    observatory_longitude: float = 3.3847
+    ccf_rough_width: float = 200.0
+    ccf_rough_step: float = 3.0
+    ccf_fine_width_min: float = 20.0
+    ccf_fine_width_multiplier: float = 6.0
+    ccf_fine_width_max: float | None = None
+    ccf_fine_step: float = 0.1
+    ccf_continuum_fraction: float = 0.4
+    ccf_continuum_iterations: int = 10
+    ccf_median_filter: int = 11
+    ccf_sigma_resolution: float = 4.0
+    ccf_gaussian_horder: int = 8
+    ccf_snr_physical_order: int = 81
+    continuum_ll: float = 1.5
+    continuum_lu: float = 5.0
+    continuum_order: int = 3
+    bad_flux_sigma: float = 8.0
+    bad_flux_max: float = 10.0
+    bad_flux_min: float = -10.0
+    moon_sigma_by_type: dict[str, float] = field(
+        default_factory=lambda: {"M5": 2.5, "K5": 3.3}
+    )
+    moon_default_sigma: float = 4.5
+    rv_error_coefficients: dict[str, tuple[float, float, float, float]] = field(
+        default_factory=lambda: {
+            "G2": (0.06544, 0.00146, 0.24416, 0.00181),
+            "G2_hot": (0.09821, 0.00014, 0.33491, 0.00113),
+            "default": (0.05348, 0.00147, 0.20695, 0.00321),
+        }
+    )
+    telluric_mask_ranges: tuple[tuple[int, int], ...] = (
+        (7030, 7050),
+        (6920, 6940),
+        (4300, 4340),
+    )
     force_preprocess: bool = False
     force_flat_extract: bool = False
     force_thar_extract: bool = False
     force_science_extract: bool = False
     force_wavelength_fit: bool = False
     force_stellar_parameters: bool = False
+
+    def __post_init__(self) -> None:
+        if self.aperture_profile_columns < 1:
+            raise ValueError("aperture_profile_columns must be at least 1")
+        if self.aperture_min_profiles < 1:
+            raise ValueError("aperture_min_profiles must be at least 1")
+        if self.aperture_radius_min < 1:
+            raise ValueError("aperture_radius_min must be at least 1")
+        if self.aperture_radius_max < self.aperture_radius_min:
+            raise ValueError("aperture_radius_max must be at least aperture_radius_min")
+        if self.drift_error_limit_ms < 0:
+            raise ValueError("drift_error_limit_ms must be non-negative")
+        if self.ccf_fine_width_min < 0:
+            raise ValueError("ccf_fine_width_min must be non-negative")
+        if self.ccf_fine_width_multiplier < 0:
+            raise ValueError("ccf_fine_width_multiplier must be non-negative")
+        if self.ccf_fine_width_max is not None and self.ccf_fine_width_max < 0:
+            raise ValueError("ccf_fine_width_max must be non-negative")
 
 
 class WhaposPipeline:
@@ -230,6 +295,7 @@ class WhaposPipeline:
             with fits.open(flat_path, memmap=False) as hdul:
                 self.master_flat = np.asarray(hdul[0].data, dtype=np.float32)
                 self.flat_header = hdul[0].header.copy()
+            self._configure_detector_geometry()
             with trace_path.open("rb") as stream:
                 trace = pickle.load(stream, encoding="latin1")
             if (not flat_rebuilt
@@ -298,6 +364,7 @@ class WhaposPipeline:
             bias_header = hdul[0].header.copy()
         master = GLOBALutils.MedianCombine_simple(self.flats, ZF=bias_data)
         master = np.ascontiguousarray(np.fliplr(master.T), dtype=np.float32)
+        self._configure_detector_geometry(master)
         hdu = fits.PrimaryHDU(master)
         hdu.header["BDATE"] = bias_header["DATE"]
         hdu.header["DATE"] = self._now()
@@ -343,6 +410,29 @@ class WhaposPipeline:
             pickle.dump(trace, stream, protocol=pickle.HIGHEST_PROTOCOL)
         print(f"\tMaster flat and trace written: {destination}")
 
+    def _configure_detector_geometry(self, master_flat: np.ndarray | None = None) -> None:
+        """Derive the extraction extent from the transformed master flat."""
+        flat = self.master_flat if master_flat is None else master_flat
+        if flat.ndim != 2:
+            raise ValueError("master flat must be a non-empty 2-D array")
+        max_column = max(0, int(flat.shape[0]) - 1)
+        self.instrument = replace(self.instrument, max_column=max_column)
+        print(f"\tConfigured extraction columns: {self.instrument.min_column} to {max_column}")
+
+    def _ccf_fine_width(self, dispersion: float) -> float:
+        """Compute a dispersion-scaled CCF fitting window without clipping broad stars."""
+        width = max(
+            self.instrument.ccf_fine_width_min,
+            self.instrument.ccf_fine_width_multiplier * dispersion,
+        )
+        if self.instrument.ccf_fine_width_max is not None:
+            width = min(width, self.instrument.ccf_fine_width_max)
+        return float(width)
+
+    def _drift_quality(self, error: float) -> float:
+        """Mark drift measurements against a configurable uncertainty limit."""
+        return 1.0 if error < self.instrument.drift_error_limit_ms else 0.0
+
     def _set_aperture_from_flat(
         self, master_flat: np.ndarray, trace_coefficients: np.ndarray
     ) -> int:
@@ -354,7 +444,9 @@ class WhaposPipeline:
 
         ncolumns, nrows = flat.shape
         columns = np.unique(np.linspace(
-            0, ncolumns - 1, min(ncolumns, 64), dtype=int
+            0, ncolumns - 1,
+            min(ncolumns, self.instrument.aperture_profile_columns),
+            dtype=int,
         ))
         centers = np.asarray([
             np.polyval(coefficient, columns) for coefficient in coefficients
@@ -367,7 +459,10 @@ class WhaposPipeline:
                 if not other_centers.size or not np.isfinite(center):
                     continue
                 spacing = float(np.min(np.abs(other_centers - center)))
-                radius = min(12, max(4, int(spacing // 3)))
+                radius = min(
+                    self.instrument.aperture_radius_max,
+                    max(self.instrument.aperture_radius_min, int(spacing // 3)),
+                )
                 pixel = int(np.rint(center))
                 lo, hi = pixel - radius, pixel + radius
                 if lo < 0 or hi >= nrows:
@@ -402,7 +497,7 @@ class WhaposPipeline:
                 if np.isfinite(width) and width > 0:
                     widths.append(width)
 
-        if len(widths) < 10:
+        if len(widths) < self.instrument.aperture_min_profiles:
             raise RuntimeError(
                 "Could not measure enough order profiles to determine the aperture"
             )
@@ -637,9 +732,14 @@ class WhaposPipeline:
         last_order = None
 
         for row, physical_order in self.order_mapping:
-            normalization = scipy.signal.medfilt(self.flat_spectrum[row, 1], 31)
+            normalization = scipy.signal.medfilt(
+                self.flat_spectrum[row, 1],
+                self.instrument.flat_normalization_filter,
+            )
             raw = lines[row] / normalization
-            arc_order = raw - scipy.signal.medfilt(raw, 101)
+            arc_order = raw - scipy.signal.medfilt(
+                raw, self.instrument.arc_background_filter
+            )
             pixel_inverse_variance = np.asarray(flux_inverse_variance[row], dtype=float)
             weights = np.zeros_like(pixel_inverse_variance)
             valid_variance = (np.isfinite(pixel_inverse_variance) & (pixel_inverse_variance > 0)
@@ -650,10 +750,14 @@ class WhaposPipeline:
             try:
                 fit = whaposAIutils.Initial_Wav_Calibration(
                     str(self.order_files[physical_order]), arc_order,
-                    row, weights, rmsmax=400, minlines=10, FixEnds=False,
+                    row, weights,
+                    rmsmax=self.instrument.per_order_rmsmax,
+                    minlines=self.instrument.min_per_order_lines,
+                    FixEnds=False,
                     Dump_Argon=False, Cheby=True,
                     porder=self.instrument.wavelength_degree_x,
-                    rough_shift=self.offset, do_xc=False, line_width=6,
+                    rough_shift=self.offset, do_xc=False,
+                    line_width=self.instrument.per_order_line_width,
                     pixelization=True, return_centroid_uncertainty=True,
                 )
             except whaposAIutils.InsufficientCalibrationLinesError as error:
@@ -836,7 +940,9 @@ class WhaposPipeline:
             raw = np.asarray(hdul[0].data, dtype=np.float32)
         exposure = float(header["EXPTIME"])
         date_obs = str(header["DATE-OBS"])
-        altitude, latitude, longitude = 2896.0, 37.0642, 3.3847
+        altitude = self.instrument.observatory_altitude
+        latitude = self.instrument.observatory_latitude
+        longitude = self.instrument.observatory_longitude
         try:
             _, ra, dec, _ = GLOBALutils.simbad_coords(object_name, mjd)
         except Exception:
@@ -921,11 +1027,14 @@ class WhaposPipeline:
         shift_ppm, _, _, _, _, rms, residuals = shift_result
         error = rms / np.sqrt(max(float(len(residuals)), 1.0))
         drift = float(np.asarray(shift_ppm).flat[0]) * 1e-6 * C_MS
-        if error < 6.0:
-            self.drift_rows.append(np.array([mjd, drift, error, exposure, 1.0]))
-        else:
-            print("\tWarning: wavelength RMS too high; setting instrumental drift to zero")
-            drift = 0.0
+        drift_quality = self._drift_quality(error)
+        self.drift_rows.append(np.array([mjd, drift, error, exposure, drift_quality]))
+        if drift_quality == 0.0:
+            print(
+                f"\tWarning: wavelength RMS uncertainty {error:.2f} m/s exceeds "
+                f"the {self.instrument.drift_error_limit_ms:.1f} m/s quality limit; "
+                "keeping the measured drift and marking it low-quality"
+            )
         np.savetxt(self.drift_path, np.vstack(self.drift_rows) if self.drift_rows else np.empty((0, 5)))
         ref_pixel = float(self.reference_pixel)
         shifted_reference_pixel = ref_pixel * (1.0 + drift / C_MS)
@@ -1015,7 +1124,9 @@ class WhaposPipeline:
             spec[4, output_order, valid_flat] = extracted[order, 2, valid_flat] * flat_flux[valid_flat] ** 2
             continuum = GLOBALutils.get_cont_single(
                 spec[0, output_order], spec[3, output_order], spec[4, output_order],
-                ll=1.5, lu=5, nc=3,
+                ll=self.instrument.continuum_ll,
+                lu=self.instrument.continuum_lu,
+                nc=self.instrument.continuum_order,
             )
             valid = spec[1, output_order] != 0
             spec[5, output_order, valid] = spec[3, output_order, valid] / np.polyval(
@@ -1034,7 +1145,12 @@ class WhaposPipeline:
                 2 * self.instrument.aperture * (self.read_noise / self.gain) ** 2
             spec[8, output_order, valid] = ratio[valid] * flat_flux[valid] / np.sqrt(np.maximum(variance, 1e-12))
             spec[8, output_order] = np.maximum(spec[8, output_order], 0.0)
-            bad = (flux > 1.0 + 8.0 / np.maximum(spec[8, output_order], 1e-12)) | (flux > 10) | (flux < -10)
+            bad = (
+                (flux > 1.0 + self.instrument.bad_flux_sigma
+                 / np.maximum(spec[8, output_order], 1e-12))
+                | (flux > self.instrument.bad_flux_max)
+                | (flux < self.instrument.bad_flux_min)
+            )
             flux[bad] = 1.0
             derivative = scipy.interpolate.splev(
                 np.arange(len(wavelengths)),
@@ -1077,14 +1193,22 @@ class WhaposPipeline:
             half_width = centers * dispersion / (GLOBALutils.Constants.c / 1e3)
             low, high = centers - half_width, centers + half_width
             velocities, xc, sn, _, order_weights = GLOBALutils.XCor(
-                spec, low, high, weights, 0, bary_factor, vel_width=200, vel_step=3,
-                spec_order=9, iv_order=10, sn_order=8, max_vel_rough=200,
+                spec, low, high, weights, 0, bary_factor,
+                vel_width=self.instrument.ccf_rough_width,
+                vel_step=self.instrument.ccf_rough_step,
+                spec_order=9, iv_order=10, sn_order=8,
+                max_vel_rough=self.instrument.ccf_rough_width,
             )
             self._mask_problem_orders(spec, order_weights)
             averaged = GLOBALutils.Average_CCF(xc, sn, sn_min=0.0, Simple=True,
                                                W=order_weights, start_order=2)
-            continuum = LOWESS(scipy.signal.medfilt(averaged, 11), velocities,
-                               frac=0.4, it=10, return_sorted=False)
+            continuum = LOWESS(
+                scipy.signal.medfilt(averaged, self.instrument.ccf_median_filter),
+                velocities,
+                frac=self.instrument.ccf_continuum_fraction,
+                it=self.instrument.ccf_continuum_iterations,
+                return_sorted=False,
+            )
             rough_velocity = velocities[np.argmin(averaged / continuum)]
             rough_state = {
                 "rvels": velocities.copy(),
@@ -1094,25 +1218,36 @@ class WhaposPipeline:
                 "rvel0_xc": rough_velocity,
             }
             spline = scipy.interpolate.splrep(velocities, continuum, k=1)
-            width = max(20.0, 6.0 * min(dispersion, 30.0))
+            width = max(
+                self.instrument.ccf_fine_width_min,
+                self.instrument.ccf_fine_width_multiplier * dispersion,
+            )
+            if self.instrument.ccf_fine_width_max is not None:
+                width = min(width, self.instrument.ccf_fine_width_max)
             velocities, xc, sn, _, order_weights = GLOBALutils.XCor(
                 spec, low, high, weights, rough_velocity, bary_factor,
-                vel_width=width, vel_step=0.1, spec_order=9,
+                vel_width=width, vel_step=self.instrument.ccf_fine_step, spec_order=9,
                 iv_order=10, sn_order=8, max_vel_rough=300,
             )
             self._mask_problem_orders(spec, order_weights)
             averaged = GLOBALutils.Average_CCF(xc, sn, sn_min=0.0, Simple=True,
                                                W=order_weights, start_order=2)
             averaged /= scipy.interpolate.splev(velocities, spline)
-            moon_sigma = {"M5": 2.5, "K5": 3.3}.get(spectral_type, 4.5)
+            moon_sigma = self.instrument.moon_sigma_by_type.get(
+                spectral_type, self.instrument.moon_default_sigma
+            )
             fit = GLOBALutils.XC_Final_Fit(
-                velocities, averaged, sigma_res=4, horder=8,
+                velocities, averaged,
+                sigma_res=self.instrument.ccf_sigma_resolution,
+                horder=self.instrument.ccf_gaussian_horder,
                 moonv=reference_velocity, moons=moon_sigma, moon=False,
             )
             moon_fit = fit
             if moon_enabled:
                 moon_fit = GLOBALutils.XC_Final_Fit(
-                    velocities, averaged, sigma_res=4, horder=8,
+                    velocities, averaged,
+                    sigma_res=self.instrument.ccf_sigma_resolution,
+                    horder=self.instrument.ccf_gaussian_horder,
                     moonv=reference_velocity, moons=moon_sigma, moon=True,
                 )
             if known_dispersion:
@@ -1123,13 +1258,18 @@ class WhaposPipeline:
         p1_m, model_m, gaussian_m, gaussian_model_m, levels_m = moon_fit
         bisector = GLOBALutils.calc_bss(velocities, averaged)[0]
         snr_order = min(range(self.ntotal),
-                        key=lambda index: abs(self.order_mapping[index][1] - 81))
+                        key=lambda index: abs(
+                            self.order_mapping[index][1]
+                            - self.instrument.ccf_snr_physical_order
+                        ))
         snr_values = spec[8, snr_order, 1000:min(1101, spec.shape[2])]
         snr_values = snr_values[np.isfinite(snr_values)]
         snr = max(float(np.median(snr_values)) if snr_values.size else 1.0, 1.0)
-        coeffs = ({"G2": (0.06544, 0.00146, 0.24416, 0.00181) if teff < 6000
-                   else (0.09821, 0.00014, 0.33491, 0.00113)}
-                  .get(spectral_type, (0.05348, 0.00147, 0.20695, 0.00321)))
+        if spectral_type == "G2":
+            coeff_key = "G2" if teff < 6000 else "G2_hot"
+        else:
+            coeff_key = "default"
+        coeffs = self.instrument.rv_error_coefficients[coeff_key]
         a, b, d, c = coeffs
         rv_error = b + (1.6 + 0.2 * gaussian[2]) * a / round(snr)
         depth = 1.0 + gaussian[0] / (gaussian[2] * np.sqrt(2 * np.pi))
@@ -1164,7 +1304,7 @@ class WhaposPipeline:
         for order in range(spec.shape[1]):
             wave = spec[0, order]
             if any(np.any((wave > low) & (wave < high))
-                   for low, high in ((7030, 7050), (6920, 6940), (4300, 4340))):
+                   for low, high in self.instrument.telluric_mask_ranges):
                 weights[order] = 0
 
     def _write_product_header(self, header_out: fits.Header, source: fits.Header,
@@ -1191,9 +1331,9 @@ class WhaposPipeline:
             "HIERARCH RA BARY": bary_ra,
             "HIERARCH DEC BARY": bary_dec,
             "HIERARCH EQUINOX": 2000,
-            "HIERARCH OBS LATITUDE": 37.0642,
-            "HIERARCH OBS LONGITUDE": 3.3847,
-            "HIERARCH OBS ALTITUDE": 2896.0,
+            "HIERARCH OBS LATITUDE": self.instrument.observatory_latitude,
+            "HIERARCH OBS LONGITUDE": self.instrument.observatory_longitude,
+            "HIERARCH OBS ALTITUDE": self.instrument.observatory_altitude,
             "HIERARCH DRIFT_CO": np.around(drift, 1),
             "HIERARCH DRIFT_CO_E": np.around(error, 1),
             "HIERARCH AIRMASS": np.around(float(np.asarray(airmass.value).flat[0]), 3),
