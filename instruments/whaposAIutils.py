@@ -559,14 +559,29 @@ def Initial_Wav_Calibration(filename, spec, order, wei, porder=3, rmsmax=75,
         return (np.polyfit(pixels[indices], wavelengths[indices], porder),
                 np.polyfit(pixels[indices], sigmas[indices], porder))
 
+    iteration_count = 0
     while True:
+        iteration_count += 1
         coeff_wavelength, coeff_sigma = fit_values(accepted)
         rms, residuals = rms_ms(coeff_wavelength, pixels[accepted], wavelengths[accepted],
                                 len(spectrum), Cheby=Cheby)
         if rms <= rmsmax or len(accepted) <= max(minlines, porder + 1):
             break
-        worst = int(np.argmax(np.abs(residuals)))
-        accepted = np.delete(accepted, worst)
+        
+        # Multi-pass rejection: remove worst 5-10% of residuals per iteration
+        abs_residuals = np.abs(residuals)
+        if iteration_count <= 2 and len(accepted) > max(minlines, porder + 1) * 1.5:
+            percentile = 85 if iteration_count == 1 else 90
+            threshold = np.percentile(abs_residuals, percentile)
+            worst_indices = np.where(abs_residuals > threshold)[0]
+            if worst_indices.size > 0:
+                accepted = np.delete(accepted, worst_indices)
+            else:
+                worst = int(np.argmax(abs_residuals))
+                accepted = np.delete(accepted, worst)
+        else:
+            worst = int(np.argmax(abs_residuals))
+            accepted = np.delete(accepted, worst)
     result = (coeff_wavelength, coeff_sigma, pixels[accepted], wavelengths[accepted],
               rms, residuals, centroids[accepted], sigmas[accepted], intensities[accepted])
     if return_centroid_uncertainty:

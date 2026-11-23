@@ -798,7 +798,30 @@ class WhaposPipeline:
         all_wavelength_uncertainties = np.concatenate(wavelength_uncertainties)
         all_sigmas = np.concatenate(sigmas)
         all_intensities = np.concatenate(intensities)
-        global_weights = 1.0 / all_wavelength_uncertainties
+        
+        # Enhanced weighting: account for line intensity and spectral order strength
+        all_wavelength_uncertainties = np.asarray(all_wavelength_uncertainties, dtype=float)
+        all_intensities = np.asarray(all_intensities, dtype=float)
+        all_orders_array = np.asarray(all_orders, dtype=float)
+        
+        # Base uncertainty-based weighting
+        base_weights = 1.0 / all_wavelength_uncertainties
+        
+        # Soft weighting by line intensity - avoid penalizing weak lines too much
+        # Lines below 5th percentile get 0.7x weight, above 95th get 1.1x
+        intensity_min = np.percentile(all_intensities, 5)
+        intensity_max = np.percentile(all_intensities, 95)
+        intensity_normalized = (all_intensities - intensity_min) / max(intensity_max - intensity_min, 1.0)
+        intensity_weight = 0.7 + 0.4 * np.clip(intensity_normalized, 0, 1)
+        
+        # Gentle weighting by order position - central orders (around 75) slightly favored
+        # Gaussian centered at order 75, sigma=50
+        central_order = 75.0
+        order_distance = np.abs(all_orders_array - central_order) / 50.0
+        order_weight = 0.85 + 0.15 * np.exp(-0.5 * order_distance ** 2)
+        
+        # Combined weight: base × intensity × order
+        global_weights = base_weights * intensity_weight * order_weight
         global_weights /= np.median(global_weights)
         initial = np.zeros((min(self.instrument.wavelength_degree_x,
                                 self.instrument.wavelength_degree_order) + 1)
