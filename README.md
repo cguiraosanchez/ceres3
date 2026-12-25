@@ -12,9 +12,31 @@ ThAr line fits use the extracted inverse variance and a smoothly integrated
 fibre profile to estimate centroid uncertainties. Existing wavelength
 solutions are refitted when the fitting method, order mapping, or pixel offset
 changes; the corresponding `*.sp.fits` products are regenerated.
+Direct execution of `instruments/whaposAIpipe.py` uses modules from the same
+checkout. When target coordinates are unavailable, WHAPOS AI also writes
+the topocentric wavelength-calibrated `.sp.fits` and merged `_1d.fits`
+products described below, without barycentric correction or RV analysis.
 
 For wide Whapos orders, tracing uses the midpoints of the profile edges,
 including flat-topped profiles. The flat background is interpolated from
 inter-order gaps, and order identification uses agreement among multiple
 ThAr line lists. Legacy wide-order traces and their dependent cached products
 are rebuilt automatically.
+
+The BACHES AI pipeline assumes a resolving power of R=10,000. Its ThAr
+line-fit initialization and CCF velocity windows use this resolution, and
+science FITS headers record it. Existing wavelength solutions are refitted.
+The optional stellar-classification mode is unavailable until
+resolution-matched models and width calibrations are provided.
+When running `python3 bachesAIpipe.py ../test_baches` from `instruments/`,
+the pipeline loads its companion modules from the same checkout rather than
+an older installed copy of CERES.
+SIMBAD coordinate lookups try each mirror for at most two rounds. If neither
+SIMBAD nor the reference-coordinate file provides usable coordinates, BACHES
+AI still writes a drift-corrected, vacuum-wavelength spectrum in the
+topocentric frame. Its FITS header marks `WAVE FRAME` as `TOPOCENTRIC` and
+uses -999 for unavailable coordinates, airmass, barycentric velocity and
+MBJD; the wavelength correction factor is 1 because no barycentric correction
+was applied. Radial-velocity and stellar analysis are skipped for that frame.
+The merged `proc/<target>_1d.fits` product contains topocentric wavelengths,
+normalized flux and flux uncertainty, with the same frame metadata.

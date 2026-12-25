@@ -24,6 +24,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import matplotlib
 matplotlib.use("Agg")
 
@@ -33,6 +36,7 @@ import scipy
 import scipy.interpolate
 import scipy.signal
 from statsmodels.nonparametric.smoothers_lowess import lowess as LOWESS
+from astropy import units as u
 from astropy.io import fits
 from math import radians
 
@@ -967,27 +971,39 @@ class WhaposPipeline:
         latitude = self.instrument.observatory_latitude
         longitude = self.instrument.observatory_longitude
         try:
-            _, ra, dec, _ = GLOBALutils.simbad_coords(object_name, mjd)
-        except Exception:
-            ra, dec = -999.0, -999.0
-        simbad_ra, simbad_dec = ra, dec
+            _, simbad_ra, simbad_dec, known_coords = GLOBALutils.simbad_coords(object_name, mjd)
+        except (RuntimeError, ValueError, IndexError) as error:
+            print(f"\tWarning: SIMBAD lookup failed for {object_name}: {error}")
+            known_coords = False
+        if not known_coords or not (
+            np.isfinite(simbad_ra) and np.isfinite(simbad_dec)
+            and 0 <= simbad_ra < 360 and -90 <= simbad_dec <= 90
+        ):
+            simbad_ra, simbad_dec = -999.0, -999.0
+        ra, dec = simbad_ra, simbad_dec
         header_ra, header_dec = GLOBALutils.getcoords(object_name, mjd, filen=str(self.reffile))
-        if header_ra != 0 and header_dec != 0:
+        if ((header_ra != 0 or header_dec != 0)
+                and np.isfinite(header_ra) and np.isfinite(header_dec)
+                and 0 <= header_ra < 360 and -90 <= header_dec <= 90):
             ra, dec = header_ra, header_dec
-        if ra == -999 or dec == -999:
-            raise ValueError(f"No usable coordinates for {object_name}")
-
-        airmass = whaposAIutils.get_airmass(ra, dec, latitude, longitude, altitude,
-                                          date_obs.replace("T", " "))
-        self._set_observer(latitude, longitude, altitude)
-        bary_result = jplephem.doppler_fraction(ra / 15.0, dec, int(mjd), mjd % 1, 1, 0.0)
-        bary_factor = 1.0 + bary_result["frac"][0]
-        bary_velocity = (bary_factor - 1.0) * C_KMS
-        delay = jplephem.pulse_delay(ra / 15.0, dec, int(mjd), mjd % 1, 1, 0.0)["delay"][0]
-        bary_mjd = mjd + delay / 86400.0
-        moon_info = self._moon_velocity(ra, dec, mjd, date_obs, latitude, longitude)
-        reference_velocity = bary_velocity + moon_info["moon_velocity"]
-        moon_enabled = moon_settings.get(Path(path).name, False)
+        have_coordinates = ra != -999.0
+        if have_coordinates:
+            airmass = whaposAIutils.get_airmass(ra, dec, latitude, longitude, altitude,
+                                              date_obs.replace("T", " "))
+            self._set_observer(latitude, longitude, altitude)
+            bary_result = jplephem.doppler_fraction(ra / 15.0, dec, int(mjd), mjd % 1, 1, 0.0)
+            bary_factor = 1.0 + bary_result["frac"][0]
+            bary_velocity = (bary_factor - 1.0) * C_KMS
+            delay = jplephem.pulse_delay(ra / 15.0, dec, int(mjd), mjd % 1, 1, 0.0)["delay"][0]
+            bary_mjd = mjd + delay / 86400.0
+            moon_info = self._moon_velocity(ra, dec, mjd, date_obs, latitude, longitude)
+            reference_velocity = bary_velocity + moon_info["moon_velocity"]
+            moon_enabled = moon_settings.get(Path(path).name, False)
+        else:
+            print(f"\tWarning: no coordinates for {object_name}; producing a topocentric "
+                  "wavelength-calibrated spectrum without barycentric correction or RV analysis")
+            airmass = -999.0 * u.dimensionless_unscaled
+            bary_factor, bary_velocity, bary_mjd = 1.0, -999.0, -999.0
 
         dark_path = self.config.output_dir / f"Dark_{exposure}.fits"
         dark = fits.getdata(dark_path) if dark_path.exists() else np.zeros_like(self.master_bias)
@@ -1071,7 +1087,7 @@ class WhaposPipeline:
                                    bary_mjd, bary_factor, bary_velocity,
                                    airmass, drift, error, arc_path,
                                    simbad_ra, simbad_dec, ra, dec)
-        if not self.config.just_extract:
+        if not self.config.just_extract and have_coordinates:
             analysis = self._analyze_star(spec, object_name, path, header,
                                           moon_info, reference_velocity,
                                           bary_factor, moon_enabled)
@@ -1087,7 +1103,12 @@ class WhaposPipeline:
                                                    bary_mjd, airmass, shifted_reference_pixel,
                                                    drift, header["EXPTIME"]))
         hdu.writeto(product, overwrite=True)
-        if not self.config.just_extract:
+        if not have_coordinates:
+            from ceres3.utils.activity import write_topocentric_1d
+            write_topocentric_1d(
+                spec, hdu.header, self.config.output_dir / "proc" / f"{stem}_1d.fits"
+            )
+        elif not self.config.just_extract:
             self._write_activity(spec, product, analysis.get("teff"))
         print(f"\tCompleted {path}; closest ThAr is {arc_path} ({seconds:.1f} s)")
 
@@ -1345,6 +1366,7 @@ class WhaposPipeline:
             "HIERARCH TEXP (S)": source["EXPTIME"],
             "HIERARCH BARYCENTRIC CORRECTION (KM/S)": bary_velocity,
             "HIERARCH (LAMBDA_BARY / LAMBDA_TOPO)": bary_factor,
+            "HIERARCH WAVE FRAME": "TOPOCENTRIC" if bary_ra == -999 else "BARYCENTRIC",
             "HIERARCH TARGET NAME": object_name,
             "HIERARCH RA": simbad_ra,
             "HIERARCH DEC": simbad_dec,

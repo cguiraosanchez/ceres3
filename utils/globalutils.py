@@ -3660,44 +3660,34 @@ def simbad_coords(obname,mjd):
 
         paths = ['https://simbad.idia.ac.za/simbad/sim-script', 'https://simbad.harvard.edu/simbad/sim-script', 'https://simbad.u-strasbg.fr/simbad/sim-script']
 
-        cond = True
-        i = 0
-        while cond:
+        script = (
+                "output console=off\n"
+                "output script=off\n"
+                "output error=merge\n"
+                "set limit 1\n"
+                "format object fmt1 \"%IDLIST(1) | %OTYPELIST(S) | %SP(S) | %COO(A) | %COO(D) | %PM(A) | %PM(D)\"\n"
+                "result full\n"
+                f"query id {obname}\n"
+        )
+        result = None
+        last_error = None
+        for path in paths * 2:
                 try:
-                        sp,ra,dec = 0,0,0
-                        (th,tfile) = tempfile.mkstemp(prefix='CP', text=True)
-                        with open(tfile, 'w') as tf:
-                            tf.write("output console=off\n")
-                            tf.write("output script=off\n")
-                            tf.write("output error=merge\n")
-                            tf.write("set limit 1\n")
-                            tf.write("format object fmt1 \"%IDLIST(1) | %OTYPELIST(S) | %SP(S) | %COO(A) | %COO(D) | %PM(A) | %PM(D)\"\n")
-                            tf.write("result full\n")
-                            tf.write(f"query id {obname}\n")
-
-                        with open(tfile, 'rb') as script_file:
-                                resp = requests.post(
-                                        paths[i],
-                                        files={"scriptFile": script_file},
-                                        timeout=10 # Recommended timeout to evoid bloquing
-                                )
-                        
-                        # If the server responds with 4xx or 4xx, raise_fors_status() launches a HTTPError,
-                        # which will be cought by the 'except' bloq except to change mirror o for a retry.
+                        resp = requests.post(
+                                path, files={"scriptFile": ("script.txt", script)},
+                                timeout=10
+                        )
                         resp.raise_for_status()
-                        
                         result = resp.text
-                except Exception as e:
-                        print(f"Failed connection or reply to {paths[i]}: {e}")
-                        if i == 0:
-                                i = 1
-                        else:
-                                i = 0
-                        print(f'Trying again to perform query to SIMBAD, changing to {paths[i]}')
-
+                except requests.exceptions.RequestException as e:
+                        last_error = e
+                        print(f"Failed connection or reply to {path}: {e}")
                 else:
-                        cond = False
+                        break
+        if result is None:
+                raise RuntimeError(f"SIMBAD query failed for {obname} after two rounds") from last_error
 
+        sp,ra,dec = 0,0,0
         lines = result.split('\n')
         info = lines[6].split('|')
         print(info)

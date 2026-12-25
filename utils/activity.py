@@ -202,6 +202,29 @@ def merge_echelle(spec, wav_idx=0, flux_idx=5, err_idx=6, snr_idx=8):
     return wavelength, flux, error
 
 
+def write_topocentric_1d(spec, header, path):
+    """Write merged topocentric wavelengths, normalized flux and uncertainty."""
+    from astropy.io import fits
+
+    wavelength, flux, inverse_variance = merge_echelle(spec)
+    good = (np.isfinite(wavelength) & (wavelength > 0) & np.isfinite(flux)
+            & np.isfinite(inverse_variance) & (inverse_variance > 0))
+    wavelength, flux, inverse_variance = (
+        wavelength[good], flux[good], inverse_variance[good]
+    )
+    if not wavelength.size:
+        raise ValueError(f"No valid spectral pixels for {path}")
+    if np.any(np.diff(wavelength) <= 0):
+        raise ValueError(f"Merged wavelengths are not strictly increasing for {path}")
+    columns = [
+        fits.Column(name="WAVELENGTH", format="D", unit="Angstrom", array=wavelength),
+        fits.Column(name="FLUX", format="D", array=flux),
+        fits.Column(name="ERROR", format="D", array=1.0 / np.sqrt(inverse_variance)),
+    ]
+    table = fits.BinTableHDU.from_columns(columns, name="SPECTRUM_1D")
+    fits.HDUList([fits.PrimaryHDU(header=header.copy()), table]).writeto(path, overwrite=True)
+
+
 def compute_activity(spec, instrument='feros', output_1d_path=None, teff=None):
     """Compute all activity indicators from an echelle spectrum array.
 
