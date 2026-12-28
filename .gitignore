@@ -3,8 +3,10 @@ __pycache__/
 *.pyc
 .env
 .vscode/
+.vscode-win/
 instruments/.whapos
 instruments/*.png
 data/whapos_wavcals.org
 data/whapos_wavcals.old
 *.swp
+test*
