@@ -557,6 +557,9 @@ def Initial_Wav_Calibration(filename, spec, order, wei, porder=3, rmsmax=75,
                         continue
                 else:
                     parameters = fitted
+                if (not np.all(np.isfinite(parameters))
+                        or parameters[1] <= 0 or parameters[2] <= 0):
+                    continue
                 record = (parameters[0], wavelength, parameters[0],
                           parameters[2], parameters[1])
                 if return_centroid_uncertainty:
@@ -604,6 +607,11 @@ def Initial_Wav_Calibration(filename, spec, order, wei, porder=3, rmsmax=75,
         else:
             worst = int(np.argmax(abs_residuals))
             accepted = np.delete(accepted, worst)
+    if not np.isfinite(rms) or rms > rmsmax:
+        raise InsufficientCalibrationLinesError(
+            f"Per-order wavelength RMS {rms:.1f} m/s exceeds {rmsmax:.1f} m/s "
+            f"with {len(accepted)} lines"
+        )
     result = (coeff_wavelength, coeff_sigma, pixels[accepted], wavelengths[accepted],
               rms, residuals, centroids[accepted], sigmas[accepted], intensities[accepted])
     if return_centroid_uncertainty:

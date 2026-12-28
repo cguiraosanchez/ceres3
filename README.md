@@ -26,6 +26,14 @@ are rebuilt automatically.
 The BACHES AI pipeline assumes a resolving power of R=10,000. Its ThAr
 line-fit initialization and CCF velocity windows use this resolution, and
 science FITS headers record it. Existing wavelength solutions are refitted.
+The fit excludes invalid line profiles and orders that cannot meet the
+per-order RMS limit, and conservatively rejects global outliers. Its 120 m/s
+global RMS target is a quality threshold, not a resolution-derived guarantee;
+the pipeline warns if the data do not reach it. Science-frame drift is the
+median differential shift of accepted lines common to the selected and
+reference arcs. Its reported uncertainty describes line-to-line scatter,
+not systematic wavelength-calibration errors; insufficient matches stop
+the reduction rather than producing an unreliable drift.
 The optional stellar-classification mode is unavailable until
 resolution-matched models and width calibrations are provided.
 When running `python3 bachesAIpipe.py ../test_baches` from `instruments/`,

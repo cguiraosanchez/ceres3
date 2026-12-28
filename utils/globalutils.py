@@ -2280,7 +2280,7 @@ def Fit_Global_Wav_Solution(pix_centers, wavelengths, orders, Wgt, p0, minlines=
 
     cond = 1
     L = np.where( np.absolute(residuals_ms) > 4.0*rms_ms )
-    if ( (len(L[0]) == 0) and (rms_ms < maxrms) ) or (N_l < minlines):
+    if ( (len(L[0]) == 0) and (rms_ms < maxrms) ) or (N_l <= minlines):
         cond=0
 
     print("\t\t\tStart Global culling with ", N_l, " number of lines")
@@ -2301,16 +2301,18 @@ def Fit_Global_Wav_Solution(pix_centers, wavelengths, orders, Wgt, p0, minlines=
                     cond = 0
 
         if cond and len(outlier_indices) > 0:
+            removable = N_l - minlines
+            if removable <= 0:
+                break
+            if len(outlier_indices) > removable:
+                ranked = np.argsort(np.abs(residuals_ms[outlier_indices]))[::-1]
+                outlier_indices = outlier_indices[ranked[:removable]]
             for idx in outlier_indices:
                 bad_wavs.append(wavelengths[I[idx]])
                 bad_ords.append(orders[I[idx]])
             for idx in sorted(outlier_indices, reverse=True):
                 I.pop(idx)
             N_l = len(I)
-
-            if N_l < minlines:
-                cond = 0
-                continue
 
             if (Cheby):
                 chebs = Calculate_chebs(pix_centers[I], orders[I]+order0, Inverse=Inv,nx=nx,nm=nm,ntotal=ntotal,npix=npix,order0=order0)
@@ -2324,7 +2326,7 @@ def Fit_Global_Wav_Solution(pix_centers, wavelengths, orders, Wgt, p0, minlines=
             rms_ms = np.sqrt( np.var( residuals_ms ) )
 
             L = np.where( np.absolute(residuals_ms) > 4.*rms_ms )
-            if ( (len(L[0]) == 0) and (rms_ms < maxrms) ) or (N_l < minlines):
+            if ( (len(L[0]) == 0) and (rms_ms < maxrms) ) or (N_l <= minlines):
                 cond = 0
 
     #for oo in np.unique(orders[I]):

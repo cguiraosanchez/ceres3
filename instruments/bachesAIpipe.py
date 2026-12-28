@@ -54,7 +54,14 @@ WIDE_TRACE_METHOD = "wide_edges_v1"
 WIDE_EXTRACTION_VERSION = "native_dispersion_v1"
 WIDE_IDENTIFICATION_METHOD = "multi_order_v1"
 STANDARD_IDENTIFICATION_METHOD = "single_order_v1"
-WAVELENGTH_FIT_VERSION = "resolution_aware_v2"
+WAVELENGTH_FIT_VERSION = "quality_filtered_v3"
+
+
+def _minimum_global_fit_lines(line_count: int, coefficient_count: int,
+                              configured_minimum: int) -> int:
+    """Keep enough lines to constrain the surface and limit rejection."""
+    return min(line_count, configured_minimum,
+               max(3 * coefficient_count, (3 * line_count + 3) // 4))
 
 
 def _available_order_files(order_dir: Path) -> dict[int, Path]:
@@ -125,7 +132,7 @@ class InstrumentConfig:
     min_global_lines: int = 500
     max_wavelength_rms: float = 120.0
     per_order_rmsmax: float = 400.0
-    min_per_order_lines: int = 10
+    min_per_order_lines: int = 7
     per_order_line_width: float = 6.0
     flat_normalization_filter: int = 31
     arc_background_filter: int = 101
@@ -153,7 +160,8 @@ class InstrumentConfig:
     continuum_ll: float = 1.5
     continuum_lu: float = 5.0
     continuum_order: int = 3
-    bad_flux_sigma: float = 8.0
+    #bad_flux_sigma: float = 8.0
+    bad_flux_sigma: float = 16.0
     bad_flux_max: float = 10.0
     bad_flux_min: float = -10.0
     moon_sigma_by_type: dict[str, float] = field(
@@ -897,7 +905,9 @@ class BachesPipeline:
             all_pixels, all_wavelengths, all_orders - order0, global_weights,
             initial, Cheby=True, maxrms=self.instrument.max_wavelength_rms,
             Inv=self.instrument.inverse_order,
-            minlines=self.instrument.min_global_lines,
+            minlines=_minimum_global_fit_lines(
+                len(all_pixels), len(initial), self.instrument.min_global_lines
+            ),
             order0=order0, ntotal=order_span,
             npix=len(last_order), nx=self.instrument.wavelength_degree_x,
             nm=self.instrument.wavelength_degree_order,
@@ -969,6 +979,54 @@ class BachesPipeline:
                      "werr": rms / np.sqrt(max(len(residuals), 1))})
         with info_path.open("wb") as stream:
             pickle.dump(info, stream, protocol=pickle.HIGHEST_PROTOCOL)
+
+    def _measure_arc_drift(self, arc: dict[str, Any],
+                           reference: dict[str, Any]) -> tuple[float, float]:
+        """Compare the same accepted lines in both arcs against the reference surface."""
+        def line_indices(solution: dict[str, Any]) -> dict[tuple[int, float], int]:
+            keys = [(int(order), float(wavelength)) for order, wavelength in
+                    zip(solution["G_ord"], solution["G_wav"])]
+            if len(set(keys)) != len(keys):
+                raise RuntimeError("Ambiguous duplicate accepted ThAr lines in wavelength solution")
+            return {key: index for index, key in enumerate(keys)}
+
+        arc_indices = line_indices(arc)
+        reference_indices = line_indices(reference)
+        common = sorted(arc_indices.keys() & reference_indices.keys())
+        if len(common) < 7 or len({order for order, _ in common}) < 2:
+            raise RuntimeError("Too few matching accepted ThAr lines or orders to measure drift")
+        orders = np.array([key[0] for key in common])
+        wavelengths = np.array([key[1] for key in common])
+        if not np.all(np.isfinite(wavelengths) & (wavelengths > 0)):
+            raise RuntimeError("Invalid accepted ThAr wavelengths for drift measurement")
+        arc_pixels = np.array([arc["G_pix"][arc_indices[key]] for key in common])
+        reference_pixels = np.array(
+            [reference["G_pix"][reference_indices[key]] for key in common]
+        )
+        kwargs = dict(
+            Inverse=self.instrument.inverse_order,
+            order0=reference["wavelength_order0"],
+            ntotal=reference["wavelength_order_span"],
+            npix=len(reference["thar_order"]),
+            nx=self.instrument.wavelength_degree_x,
+            nm=self.instrument.wavelength_degree_order,
+        )
+
+        def predicted(pixels: np.ndarray) -> np.ndarray:
+            chebyshev = GLOBALutils.Calculate_chebs(pixels, orders, **kwargs)
+            return GLOBALutils.Joint_Polynomial_Cheby(
+                reference["p1"], chebyshev,
+                self.instrument.wavelength_degree_x,
+                self.instrument.wavelength_degree_order,
+            ) / orders
+
+        shifts = C_MS * (predicted(reference_pixels) - predicted(arc_pixels)) / wavelengths
+        if not np.all(np.isfinite(shifts)):
+            raise RuntimeError("Non-finite matching ThAr line drift measurements")
+        drift = float(np.median(shifts))
+        scatter = 1.4826 * np.median(np.abs(shifts - drift))
+        error = float(1.2533 * scatter / np.sqrt(len(shifts)))
+        return drift, error
 
     def _reduce_science_frames(self) -> None:
         """Filter science targets and isolate errors to the failing exposure."""
@@ -1103,27 +1161,12 @@ class BachesPipeline:
         arc_path = str(self.thars[arc_index])
         arc_solution = self.wav_solutions[arc_path]
         reference = self.reference_solution
-        order0 = reference["wavelength_order0"]
-        order_span = reference["wavelength_order_span"]
-        shift_result = GLOBALutils.Global_Wav_Solution_vel_shift(
-            arc_solution["All_Pixel_Centers"], arc_solution["All_Wavelengths"],
-            arc_solution["All_Orders"] - order0, np.ones(arc_solution["All_Intensities"].shape),
-            reference["p1"], Cheby=True, Inv=self.instrument.inverse_order,
-            maxrms=self.instrument.max_wavelength_rms,
-            minlines=self.instrument.min_global_lines,
-            order0=order0, ntotal=order_span,
-            npix=len(arc_solution["thar_order"]),
-            nx=self.instrument.wavelength_degree_x,
-            nm=self.instrument.wavelength_degree_order,
-        )
-        shift_ppm, _, _, _, _, rms, residuals = shift_result
-        error = rms / np.sqrt(max(float(len(residuals)), 1.0))
-        drift = float(np.asarray(shift_ppm).flat[0]) * 1e-6 * C_MS
+        drift, error = self._measure_arc_drift(arc_solution, reference)
         drift_quality = self._drift_quality(error)
         self.drift_rows.append(np.array([mjd, drift, error, exposure, drift_quality]))
         if drift_quality == 0.0:
             print(
-                f"\tWarning: wavelength RMS uncertainty {error:.2f} m/s exceeds "
+                f"\tWarning: arc drift uncertainty {error:.2f} m/s exceeds "
                 f"the {self.instrument.drift_error_limit_ms:.1f} m/s quality limit; "
                 "keeping the measured drift and marking it low-quality"
             )
