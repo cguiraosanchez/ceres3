@@ -39,7 +39,11 @@ resolution-matched models and width calibrations are provided.
 When running `python3 bachesAIpipe.py ../test_baches` from `instruments/`,
 the pipeline loads its companion modules from the same checkout rather than
 an older installed copy of CERES.
-SIMBAD coordinate lookups try each mirror for at most two rounds. If neither
+SIMBAD coordinate lookups use the SIMBAD TAP service and try the Strasbourg
+and Harvard mirrors for at most two rounds. They propagate J2000 ICRS
+coordinates to the observation MJD using the available proper motions;
+missing proper-motion components are treated as zero. No distance or radial
+velocity is assumed for this propagation. If neither
 SIMBAD nor the reference-coordinate file provides usable coordinates, BACHES
 AI still writes a drift-corrected, vacuum-wavelength spectrum in the
 topocentric frame. Its FITS header marks `WAVE FRAME` as `TOPOCENTRIC` and

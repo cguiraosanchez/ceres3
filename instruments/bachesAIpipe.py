@@ -1202,7 +1202,7 @@ class BachesPipeline:
         if not have_coordinates:
             from ceres3.utils.activity import write_topocentric_1d
             write_topocentric_1d(
-                spec, hdu.header, self.config.output_dir / "proc" / f"{stem}_1d.fits"
+                spec, hdu.header, self.config.output_dir / "proc" / f"{stem}.1d.fits"
             )
         elif not self.config.just_extract:
             self._write_activity(spec, product, analysis.get("teff"))

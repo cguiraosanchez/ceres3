@@ -1,3 +1,5 @@
+import csv
+import io
 import os
 import sys
 import tempfile
@@ -20,7 +22,10 @@ if not hasattr(integrate, 'simps'):
 import scipy.special as sp
 import requests
 from statsmodels.nonparametric.smoothers_lowess import lowess
+from astropy import units as u
+from astropy.coordinates import SkyCoord
 from astropy.io import fits as pyfits
+from astropy.time import Time
 from PyAstronomy import pyasl
 
 def _native(arr):
@@ -3593,6 +3598,7 @@ def identify_order(thar, path, window=100,di=0.5):
 
 
 def simbad_coords(obname,mjd):
+        """Return spectral type and ICRS coordinates at MJD, or an unknown-object flag."""
         if obname.lower() == 'alphacent':
                 obname = 'alpha cent'
         elif obname.lower() == 'alphaboo':
@@ -3660,23 +3666,23 @@ def simbad_coords(obname,mjd):
         elif obname.lower() == 'omicronpup':
                 obname = 'omi pup'
 
-        paths = ['https://simbad.idia.ac.za/simbad/sim-script', 'https://simbad.harvard.edu/simbad/sim-script', 'https://simbad.u-strasbg.fr/simbad/sim-script']
-
-        script = (
-                "output console=off\n"
-                "output script=off\n"
-                "output error=merge\n"
-                "set limit 1\n"
-                "format object fmt1 \"%IDLIST(1) | %OTYPELIST(S) | %SP(S) | %COO(A) | %COO(D) | %PM(A) | %PM(D)\"\n"
-                "result full\n"
-                f"query id {obname}\n"
+        paths = [
+                'https://simbad.cds.unistra.fr/simbad/sim-tap/sync',
+                'https://simbad.harvard.edu/simbad/sim-tap/sync',
+        ]
+        identifier = obname.replace("'", "''")
+        query = (
+                "SELECT TOP 1 basic.ra, basic.dec, basic.pmra, basic.pmdec, basic.sp_type "
+                "FROM basic JOIN ident ON basic.oid = ident.oidref "
+                f"WHERE ident.id = '{identifier}'"
         )
         result = None
         last_error = None
         for path in paths * 2:
                 try:
                         resp = requests.post(
-                                path, files={"scriptFile": ("script.txt", script)},
+                                path, data={"request": "doQuery", "lang": "ADQL",
+                                            "format": "csv", "query": query},
                                 timeout=10
                         )
                         resp.raise_for_status()
@@ -3689,29 +3695,29 @@ def simbad_coords(obname,mjd):
         if result is None:
                 raise RuntimeError(f"SIMBAD query failed for {obname} after two rounds") from last_error
 
-        sp,ra,dec = 0,0,0
-        lines = result.split('\n')
-        info = lines[6].split('|')
-        print(info)
-        if 'Unrecognized' in info[0] or 'not' in info[0]:
-                know = False
-        else:
-                know = True
-                sp,ra,dec,pmra,pmdec = info[2],info[3],info[4],info[5],info[6]
-
-                if '~' in pmra:
-                        pmra = '0.'
-                if '~' in pmdec:
-                        pmdec = '0.'
-
-                rad = ra.split()
-                decd = dec.split()
-                ra = float(rad[0])*360./24. + float(rad[1])*6./24. + float(rad[2])/240. +  (float(pmra)/(3600*1000.))*((mjd-51544.5)/365.)
-                if float(decd[0])<0:
-                        dec = -(np.absolute(float(decd[0])) + float(decd[1])/60. + float(decd[2])/3600.) +  (float(pmdec)/(3600*1000.))*((mjd-51544.5)/365.)
-                else:
-                        dec = float(decd[0]) + float(decd[1])/60. + float(decd[2])/3600. +  (float(pmdec)/(3600*1000.))*((mjd-51544.5)/365.)
-        return sp,ra,dec,know
+        rows = csv.DictReader(io.StringIO(result))
+        required = {'ra', 'dec', 'pmra', 'pmdec', 'sp_type'}
+        if rows.fieldnames is None or not required.issubset(rows.fieldnames):
+                raise ValueError(f"Invalid SIMBAD TAP response for {obname}")
+        row = next(rows, None)
+        if row is None:
+                return 0, 0, 0, False
+        if any(row[name] is None for name in required) or None in row:
+                raise ValueError(f"Incomplete SIMBAD TAP response for {obname}")
+        if not row['ra'] or not row['dec']:
+                print(f"SIMBAD has no coordinates for {obname}")
+                return 0, 0, 0, False
+        ra, dec = float(row['ra']), float(row['dec'])
+        pmra, pmdec = float(row['pmra'] or 0), float(row['pmdec'] or 0)
+        if not all(np.isfinite(value) for value in (ra, dec, pmra, pmdec)) or not (0 <= ra < 360 and -90 <= dec <= 90):
+                raise ValueError(f"Invalid SIMBAD coordinates or proper motion for {obname}")
+        # SIMBAD's pmra is mu_alpha*cos(dec), not the rate of right ascension.
+        coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg,
+                         pm_ra_cosdec=pmra * u.mas / u.yr,
+                         pm_dec=pmdec * u.mas / u.yr,
+                         obstime=Time('J2000'), frame='icrs')
+        coord = coord.apply_space_motion(new_obstime=Time(mjd, format='mjd'))
+        return row['sp_type'] or '~', coord.ra.deg, coord.dec.deg, True
 
 def spec_ccf(sw,sf,mw,mf,vi,vf,dv):
         mf = mf -1
