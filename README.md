@@ -50,5 +50,5 @@ topocentric frame. Its FITS header marks `WAVE FRAME` as `TOPOCENTRIC` and
 uses -999 for unavailable coordinates, airmass, barycentric velocity and
 MBJD; the wavelength correction factor is 1 because no barycentric correction
 was applied. Radial-velocity and stellar analysis are skipped for that frame.
-The merged `proc/<target>_1d.fits` product contains topocentric wavelengths,
+The merged `proc/<target>.1d.fits` product contains topocentric wavelengths,
 normalized flux and flux uncertainty, with the same frame metadata.
